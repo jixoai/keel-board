@@ -14,6 +14,7 @@ import (
 
 	"github.com/jixoai/keel-board/pgadapter"
 	"github.com/jixoai/keel-board/server"
+	"github.com/jixoai/keel-board/sqliteadapter"
 	boardsync "github.com/jixoai/keel-board/sync"
 	"github.com/jixoai/keel-board/sync/chatsdk"
 	"github.com/jixoai/keel-board/sync/github"
@@ -41,8 +42,8 @@ type syncFlags struct {
 func registerSyncFlags(flags *flag.FlagSet) *syncFlags {
 	cfg := &syncFlags{}
 	flags.StringVar(&cfg.tenant, "sync-tenant", "default", "the board tenant sync serves")
-	flags.StringVar(&cfg.dsn, "sync-dsn", "", "PostgreSQL DSN for sync state; empty uses --dsn, or memory when --dsn is empty")
-	flags.StringVar(&cfg.schema, "sync-schema", "", "schema for the sync tables; empty uses the database default")
+	flags.StringVar(&cfg.dsn, "sync-dsn", "", "DSN for sync state (postgres:// or sqlite:/path); empty uses KEEL_SYNC_DSN then the board backend")
+	flags.StringVar(&cfg.schema, "sync-schema", "", "PostgreSQL schema for the sync tables; empty uses the database default")
 	flags.Func("sync-key", "a connection key and platform, key=platform (repeatable)", func(value string) error {
 		cfg.keys = append(cfg.keys, value)
 		return nil
@@ -331,10 +332,59 @@ func splitList(value string) []string {
 	return out
 }
 
-// buildSyncOptions parses the flags, builds the adapters and entries, and
-// upserts the tenant's connection records. The registry and store are the
-// process's; the caller starts the workers.
-func buildSyncOptions(ctx context.Context, flags *syncFlags, boardTenant string) (*serverSyncRuntime, error) {
+// openSyncStore opens the sync backend for its profile. The declared
+// capability preflight runs before OpenSync, so a cluster-profile SQLite
+// refusal creates no database file and applies no migration.
+func openSyncStore(ctx context.Context, cfg storeConfig, profile assemblyProfile, schema string) (syncstore.Store, func(), string, error) {
+	if schema != "" && cfg.Dialect != storePostgres {
+		return nil, nil, "", fmt.Errorf("--sync-schema applies only to PostgreSQL, not %s", cfg.Dialect)
+	}
+	switch cfg.Dialect {
+	case storeMemory:
+		memory, err := syncstore.NewMemory(syncstore.Config{})
+		if err != nil {
+			return nil, nil, "", err
+		}
+		return memory, func() {}, "memory", nil
+	case storePostgres:
+		if err := preflightProfile(storePostgres, backendService, "postgres sync", profile); err != nil {
+			return nil, nil, "", err
+		}
+		postgres, err := pgadapter.OpenSync(ctx, pgadapter.SyncOptions{
+			DSN: cfg.DSN, SearchPath: schema,
+		})
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if err := requireAdapterCapabilities(postgres, profile); err != nil {
+			postgres.Close()
+			return nil, nil, "", profileError("postgres sync", profile, err)
+		}
+		return postgres, postgres.Close, "postgres", nil
+	case storeSQLite:
+		if err := preflightProfile(storeSQLite, backendService, "sqlite sync", profile); err != nil {
+			return nil, nil, "", err
+		}
+		sqliteStore, err := sqliteadapter.OpenSync(ctx, sqliteadapter.SyncOptions{
+			Path: cfg.DSN, BusyTimeout: cfg.BusyTimeout,
+		})
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if err := requireAdapterCapabilities(sqliteStore, profile); err != nil {
+			sqliteStore.Close()
+			return nil, nil, "", profileError("sqlite sync", profile, err)
+		}
+		return sqliteStore, sqliteStore.Close, cfg.String(), nil
+	default:
+		return nil, nil, "", fmt.Errorf("unexpected sync dialect %q", cfg.Dialect)
+	}
+}
+
+// buildSyncOptions parses the flags, opens the sync store, builds the adapters
+// and entries, and upserts the tenant's connection records. The registry and
+// store are the process's; the caller starts the workers.
+func buildSyncOptions(ctx context.Context, flags *syncFlags, boardTenant string, boardCfg storeConfig, profile assemblyProfile, busy time.Duration) (*serverSyncRuntime, error) {
 	if !flags.enabled() {
 		return nil, nil
 	}
@@ -346,26 +396,17 @@ func buildSyncOptions(ctx context.Context, flags *syncFlags, boardTenant string)
 	if dsn == "" {
 		dsn = strings.TrimSpace(os.Getenv("KEEL_SYNC_DSN"))
 	}
-	var store syncstore.Store
-	var closeStore func()
-	if dsn == "" {
-		memory, err := syncstore.NewMemory(syncstore.Config{})
+	cfg := boardCfg
+	if dsn != "" {
+		cfg, err = resolveStoreConfig("", dsn, busy)
 		if err != nil {
 			return nil, err
 		}
-		store, closeStore = memory, func() {}
-	} else {
-		postgres, err := pgadapter.OpenSync(ctx, pgadapter.SyncOptions{
-			DSN: dsn, SearchPath: strings.TrimSpace(flags.schema),
-		})
-		if err != nil {
-			return nil, err
-		}
-		if err := requireAdapterCapabilities(postgres); err != nil {
-			postgres.Close()
-			return nil, err
-		}
-		store, closeStore = postgres, postgres.Close
+	}
+	schema := strings.TrimSpace(flags.schema)
+	store, closeStore, _, err := openSyncStore(ctx, cfg, profile, schema)
+	if err != nil {
+		return nil, err
 	}
 	tenant := strings.TrimSpace(flags.tenant)
 	if tenant == "" {

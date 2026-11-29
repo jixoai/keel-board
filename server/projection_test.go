@@ -16,6 +16,7 @@ import (
 	"github.com/jixoai/keel-board/log"
 	"github.com/jixoai/keel-board/protocol"
 	"github.com/jixoai/keel-board/server"
+	"github.com/jixoai/keel-board/storage"
 	"github.com/jixoai/keel-board/store"
 )
 
@@ -181,6 +182,36 @@ func TestProjectionWriteRefusedAsUnavailable(t *testing.T) {
 	events.fail.Store(false)
 	if status, _ := post("allowed"); status != http.StatusCreated {
 		t.Fatalf("a healthy write: %d", status)
+	}
+}
+
+// busyAppendStore reports lock contention, as the SQLite adapter does when a
+// write outlives busy_timeout.
+type busyAppendStore struct{ *store.Memory }
+
+func (b *busyAppendStore) Append(context.Context, string, []store.Record, uint64) (store.AppendResult, error) {
+	return store.AppendResult{}, storage.ErrBusy
+}
+
+// TestBusyWriteIsUnavailable proves a storage lock timeout is a 503 with a
+// retryable code, not a generic 500.
+func TestBusyWriteIsUnavailable(t *testing.T) {
+	board := log.New(log.Options{Store: &busyAppendStore{Memory: store.NewMemory()}})
+	httpServer := httptest.NewServer(server.New(server.Options{Board: board}))
+	defer httpServer.Close()
+
+	response, err := http.Post(httpServer.URL+server.APIPrefix+"/messages", "application/json",
+		bytes.NewReader([]byte(`{"channel":"work","text":"busy"}`)))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer response.Body.Close()
+	var failure protocol.ErrorBody
+	if err := json.NewDecoder(response.Body).Decode(&failure); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if response.StatusCode != http.StatusServiceUnavailable || failure.Error.Code != protocol.CodeUnavailable {
+		t.Fatalf("busy write = %d %+v", response.StatusCode, failure)
 	}
 }
 

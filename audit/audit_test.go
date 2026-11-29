@@ -3,8 +3,8 @@ package audit_test
 import (
 	"context"
 	"fmt"
-	"github.com/jixoai/keel-board/pgadapter"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/jixoai/keel-board/audit"
+	"github.com/jixoai/keel-board/pgadapter"
+	"github.com/jixoai/keel-board/sqliteadapter"
 )
 
 func testDSN(t *testing.T) string {
@@ -20,6 +22,9 @@ func testDSN(t *testing.T) string {
 		if dsn := strings.TrimSpace(os.Getenv(name)); dsn != "" {
 			return dsn
 		}
+	}
+	if strings.TrimSpace(os.Getenv("KEEL_BOARD_SKIP_POSTGRES")) != "" {
+		t.Skip("PostgreSQL tests skipped by KEEL_BOARD_SKIP_POSTGRES; this run is SQLite-only")
 	}
 	if strings.TrimSpace(os.Getenv("CI")) != "" {
 		t.Fatal("CI requires KEEL_BOARD_TEST_DSN (or TEST_DSN); PostgreSQL tests must not be skipped")
@@ -52,8 +57,24 @@ func newTestSchema(t *testing.T, dsn string) string {
 	return name
 }
 
-func TestMemoryAppendRecentAndTenantIsolation(t *testing.T) {
-	store := audit.NewMemory()
+func TestAppendRecentAndTenantIsolation(t *testing.T) {
+	t.Run("memory", func(t *testing.T) {
+		testAppendRecentAndTenantIsolation(t, audit.NewMemory())
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		store, err := sqliteadapter.OpenAudit(t.Context(), sqliteadapter.AuditOptions{
+			Path: filepath.Join(t.TempDir(), "audit.db"),
+		})
+		if err != nil {
+			t.Fatalf("opening SQLite audit store: %v", err)
+		}
+		t.Cleanup(store.Close)
+		testAppendRecentAndTenantIsolation(t, store)
+	})
+}
+
+func testAppendRecentAndTenantIsolation(t *testing.T, store audit.Store) {
+	t.Helper()
 	ctx := t.Context()
 	for _, tenant := range []string{"tenant-a", "tenant-a", "tenant-b"} {
 		if _, err := store.Append(ctx, audit.Event{

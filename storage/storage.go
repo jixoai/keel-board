@@ -71,6 +71,11 @@ func (c Capabilities) Require(capability Capability) error {
 // does not declare.
 var ErrUnsupported = errors.New("storage: capability is not supported")
 
+// ErrBusy is returned, wrapped, when a backend's write lock could not be
+// acquired within the configured wait. It is retryable, not a data error: the
+// HTTP layer maps it to 503 and workers retry it.
+var ErrBusy = errors.New("storage: the backend is busy")
+
 // Unsupported builds the error an adapter returns for a capability it does not
 // declare.
 func Unsupported(capability Capability) error {

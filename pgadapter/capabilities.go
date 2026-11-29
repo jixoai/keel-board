@@ -22,3 +22,8 @@ func (p *AuditStore) Capabilities() storage.Capabilities { return postgresCapabi
 
 // Capabilities implements storage.Reporter.
 func (p *Automation) Capabilities() storage.Capabilities { return postgresCapabilities }
+
+// DeclaredCapabilities states the guarantees without opening a database. The
+// assembly gate uses it to refuse an unsupported profile before a backend is
+// created or migrated.
+func DeclaredCapabilities() storage.Capabilities { return postgresCapabilities }

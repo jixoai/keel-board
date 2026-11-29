@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/jixoai/keel-board/pgadapter"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,7 +15,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jixoai/keel-board/automation"
+	"github.com/jixoai/keel-board/pgadapter"
 	"github.com/jixoai/keel-board/protocol"
+	"github.com/jixoai/keel-board/sqliteadapter"
 )
 
 func testDSN(t *testing.T) string {
@@ -24,6 +26,9 @@ func testDSN(t *testing.T) string {
 		if dsn := strings.TrimSpace(os.Getenv(name)); dsn != "" {
 			return dsn
 		}
+	}
+	if strings.TrimSpace(os.Getenv("KEEL_BOARD_SKIP_POSTGRES")) != "" {
+		t.Skip("PostgreSQL tests skipped by KEEL_BOARD_SKIP_POSTGRES; this run is SQLite-only")
 	}
 	if strings.TrimSpace(os.Getenv("CI")) != "" {
 		t.Fatal("CI requires KEEL_BOARD_TEST_DSN (or TEST_DSN); PostgreSQL tests must not be skipped")
@@ -92,6 +97,19 @@ func withStores(t *testing.T, cfg automation.Config, fn func(t *testing.T, store
 		dsn := testDSN(t)
 		schema := newTestSchema(t, dsn)
 		fn(t, openPostgres(t, dsn, schema, cfg))
+	})
+	// SQLite declares no cross-process leases, so its assembly is one process.
+	// These contract tests are single-process: a fresh file per test is the
+	// whole backend.
+	t.Run("sqlite", func(t *testing.T) {
+		sqliteStore, err := sqliteadapter.OpenAutomation(t.Context(), sqliteadapter.AutomationOptions{
+			Path: filepath.Join(t.TempDir(), "automation.db"), Config: cfg,
+		})
+		if err != nil {
+			t.Fatalf("opening SQLite automation store: %v", err)
+		}
+		t.Cleanup(sqliteStore.Close)
+		fn(t, sqliteStore)
 	})
 }
 

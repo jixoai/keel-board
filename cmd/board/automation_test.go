@@ -26,7 +26,7 @@ func TestAutomationWorkersSmoke(t *testing.T) {
 	board := log.New(log.Options{Store: store.NewMemory()})
 	runtime, err := buildAutomation(context.Background(), &automationFlags{
 		tenant: "default", poll: 10 * time.Millisecond, lease: 5 * time.Minute,
-	}, "")
+	}, storeConfig{Dialect: storeMemory}, profileSingle, 5*time.Second)
 	if err != nil {
 		t.Fatalf("build automation: %v", err)
 	}

@@ -23,6 +23,7 @@ import (
 	"github.com/jixoai/keel-board/log"
 	"github.com/jixoai/keel-board/metrics"
 	"github.com/jixoai/keel-board/protocol"
+	"github.com/jixoai/keel-board/storage"
 )
 
 // APIPrefix is where the board is mounted.
@@ -392,6 +393,11 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		writeError(w, protocol.NewError(protocol.CodeUnavailable, "the board operation timed out"))
+		return
+	}
+	if errors.Is(err, storage.ErrBusy) {
+		s.logger.Warn("the storage backend is busy", "method", r.Method, "path", r.URL.Path)
+		writeError(w, protocol.NewError(protocol.CodeUnavailable, "the storage backend is busy: retry the request"))
 		return
 	}
 	if errors.Is(err, log.ErrHeadMoved) {
