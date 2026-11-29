@@ -6,7 +6,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jixoai/keel-board/pgadapter"
+	"github.com/jixoai/keel-board/pgadapter/logstore"
+	"github.com/jixoai/keel-board/sqliteadapter"
 	db "github.com/jixoai/keel-board/sqliteadapter/db"
+	sqlitelogstore "github.com/jixoai/keel-board/sqliteadapter/logstore"
+	"github.com/jixoai/keel-board/storage"
 )
 
 // storeDialect names the backend a process runs. It is explicit: a DSN scheme
@@ -115,20 +120,28 @@ func dialectFromDSN(dsn string) (storeDialect, error) {
 }
 
 // sqlitePath normalizes a SQLite DSN to a filesystem path. Accepted forms:
-// sqlite:/abs/path.db, sqlite:///abs/path.db, sqlite:relative.db, file:/path.db,
-// and a plain path (with an explicit --store sqlite). Query parameters are
-// refused: the adapter owns WAL, busy_timeout, foreign_keys and the write-lock
-// mode, and a caller cannot weaken them.
+// sqlite:/abs/path.db, SQLITE:/abs/path.db, sqlite:relative.db, file:/path.db
+// (case-insensitive scheme), and a plain path (with an explicit --store
+// sqlite). URL-style "://" separators, fragments, and query parameters are
+// refused: the adapter owns WAL, busy_timeout, foreign_keys, the write-lock
+// mode and the file's permissions, and a caller cannot weaken them.
 func sqlitePath(dsn string) (string, error) {
 	value := strings.TrimSpace(dsn)
-	for _, prefix := range []string{"sqlite://", "sqlite:", "file://", "file:"} {
-		if strings.HasPrefix(value, prefix) {
-			value = strings.TrimPrefix(value, prefix)
-			break
-		}
+	if strings.Contains(value, "://") {
+		return "", errors.New("a SQLite DSN uses sqlite:/path or file:/path, not a :// URL")
+	}
+	if strings.Contains(value, "#") {
+		return "", errors.New("a SQLite DSN must not carry a fragment")
 	}
 	if strings.Contains(value, "?") {
 		return "", errors.New("a SQLite DSN must not carry query parameters; the adapter owns its connection policy")
+	}
+	lower := strings.ToLower(value)
+	switch {
+	case strings.HasPrefix(lower, "sqlite:"):
+		value = value[len("sqlite:"):]
+	case strings.HasPrefix(lower, "file:"):
+		value = value[len("file:"):]
 	}
 	if strings.TrimSpace(value) == "" {
 		return "", errors.New("a SQLite DSN needs a file path")
@@ -145,4 +158,64 @@ func auxiliaryStore(explicit string, busy time.Duration, cfg storeConfig) (store
 		return cfg, nil
 	}
 	return resolveStoreConfig("", explicit, busy)
+}
+
+// declaredCapabilities returns an adapter's promise without opening it. It is
+// what lets the cluster profile refuse SQLite before a database file is
+// created or migrated. Memory has no durable adapter and is gated separately by
+// --dev.
+func declaredCapabilities(dialect storeDialect, backend storeBackend) (storage.Capabilities, bool) {
+	switch dialect {
+	case storePostgres:
+		if backend == backendLog {
+			return pglogstore.DeclaredCapabilities(), true
+		}
+		return pgadapter.DeclaredCapabilities(), true
+	case storeSQLite:
+		if backend == backendLog {
+			return sqlitelogstore.DeclaredCapabilities(), true
+		}
+		return sqliteadapter.DeclaredCapabilities(), true
+	default:
+		return storage.Capabilities{}, false
+	}
+}
+
+// storeBackend selects which adapter's declaration a preflight reads.
+type storeBackend int
+
+const (
+	backendService storeBackend = iota
+	backendLog
+)
+
+// preflightProfile checks the profile against the adapter's declared
+// capabilities before opening it.
+func preflightProfile(dialect storeDialect, backend storeBackend, name string, profile assemblyProfile) error {
+	capabilities, ok := declaredCapabilities(dialect, backend)
+	if !ok {
+		return nil
+	}
+	for _, capability := range profile.requiredCapabilities() {
+		if err := capabilities.Require(capability); err != nil {
+			return profileError(name, profile, err)
+		}
+	}
+	return nil
+}
+
+// validateDevSelection makes the in-memory store an explicit development
+// choice. The no-DSN path used to select memory silently; now it needs --dev,
+// and --dev cannot be combined with a durable DSN.
+func validateDevSelection(cfg storeConfig, dev bool) error {
+	if cfg.Dialect == storeMemory {
+		if !dev {
+			return errors.New("the memory store is development-only; pass --dev (or a durable --dsn)")
+		}
+		return nil
+	}
+	if dev {
+		return errors.New("--dev selects the in-memory store; omit --dsn")
+	}
+	return nil
 }

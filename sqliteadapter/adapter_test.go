@@ -4,11 +4,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jixoai/keel-board/automation"
 	"github.com/jixoai/keel-board/sqliteadapter"
 	db "github.com/jixoai/keel-board/sqliteadapter/db"
 	sqlitelogstore "github.com/jixoai/keel-board/sqliteadapter/logstore"
@@ -16,6 +18,7 @@ import (
 	"github.com/jixoai/keel-board/storage"
 	"github.com/jixoai/keel-board/store"
 	boardsync "github.com/jixoai/keel-board/sync"
+	"github.com/jixoai/keel-board/syncstore"
 )
 
 // TestConnectionPolicy proves the adapter's guarantees are the file's, not a
@@ -401,5 +404,379 @@ func TestLeaseAcrossHandlesIsSingleWinner(t *testing.T) {
 	}
 	if err := capabilities.Require(storage.CrossProcessLeases); !errors.Is(err, storage.ErrUnsupported) {
 		t.Fatalf("Require(CrossProcessLeases) = %v, want ErrUnsupported", err)
+	}
+}
+
+// TestDatabaseFilesArePrivate proves the database and its WAL/SHM sidecars are
+// 0600. SQLite normally copies the database's mode to a sidecar; the adapter
+// enforces the mode on every open and after every commit.
+func TestDatabaseFilesArePrivate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private.db")
+	// A database left by an older build with 0644 is tightened on open.
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logStore, err := sqlitelogstore.OpenLog(t.Context(), sqlitelogstore.LogOptions{Path: path})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer logStore.Close()
+	if _, err := logStore.Append(t.Context(), "mode-tenant", []store.Record{{
+		Seq: 1, Type: "probe", Payload: []byte(`{"mode":"private"}`),
+	}}, 0); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	assertMode(t, path, 0o600)
+	for _, suffix := range []string{"-wal", "-shm"} {
+		sidecar := path + suffix
+		for attempt := 0; attempt < 50; attempt++ {
+			if _, err := os.Stat(sidecar); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		assertMode(t, sidecar, 0o600)
+	}
+}
+
+func assertMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("%s mode = %#o, want %#o", path, got, want)
+	}
+}
+
+// TestApplicationIdentity proves a foreign application_id and a newer
+// user_version are refused, and a new file is stamped with this adapter's
+// identity and generation.
+func TestApplicationIdentity(t *testing.T) {
+	t.Run("fresh file is stamped", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "stamped.db")
+		store, err := sqlitelogstore.OpenLog(t.Context(), sqlitelogstore.LogOptions{Path: path})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		store.Close()
+		handle, err := db.Open(t.Context(), db.Options{Path: path})
+		if err != nil {
+			t.Fatalf("inspect: %v", err)
+		}
+		defer handle.Close()
+		var applicationID, userVersion int64
+		if err := handle.SQL().QueryRowContext(t.Context(), "PRAGMA application_id").Scan(&applicationID); err != nil {
+			t.Fatal(err)
+		}
+		if err := handle.SQL().QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&userVersion); err != nil {
+			t.Fatal(err)
+		}
+		if applicationID != schema.ApplicationID || userVersion != schema.UserVersion {
+			t.Fatalf("identity = app %#x version %d, want app %#x version %d",
+				applicationID, userVersion, schema.ApplicationID, schema.UserVersion)
+		}
+	})
+	t.Run("foreign application is refused", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "foreign.db")
+		foreign, err := db.Open(t.Context(), db.Options{Path: path, ApplicationID: 0x12345678})
+		if err != nil {
+			t.Fatalf("create foreign: %v", err)
+		}
+		foreign.Close()
+		if _, err := sqlitelogstore.OpenLog(t.Context(), sqlitelogstore.LogOptions{Path: path}); !errors.Is(err, db.ErrForeignDatabase) {
+			t.Fatalf("foreign open = %v, want ErrForeignDatabase", err)
+		}
+	})
+	t.Run("newer user_version is refused", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "newer.db")
+		handle, err := db.Open(t.Context(), db.Options{Path: path, ApplicationID: schema.ApplicationID})
+		if err != nil {
+			t.Fatalf("create ours: %v", err)
+		}
+		if _, err := handle.SQL().ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version = %d", schema.UserVersion+1)); err != nil {
+			handle.Close()
+			t.Fatal(err)
+		}
+		handle.Close()
+		if _, err := sqlitelogstore.OpenLog(t.Context(), sqlitelogstore.LogOptions{Path: path}); !errors.Is(err, db.ErrNewerDatabase) {
+			t.Fatalf("newer open = %v, want ErrNewerDatabase", err)
+		}
+	})
+}
+
+// TestSubMillisecondBusyTimeout proves a sub-millisecond timeout is not rounded
+// into the default: the driver gets busy_timeout=0 and a held write fails at
+// once with the typed busy error.
+func TestSubMillisecondBusyTimeout(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "subms.db")
+	ctx := t.Context()
+	holder, err := db.Open(ctx, db.Options{Path: path, BusyTimeout: time.Microsecond})
+	if err != nil {
+		t.Fatalf("open holder: %v", err)
+	}
+	defer holder.Close()
+	if err := holder.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TABLE probe (x INTEGER) STRICT`)
+		return err
+	}); err != nil {
+		t.Fatalf("create probe: %v", err)
+	}
+	contender, err := db.Open(ctx, db.Options{Path: path, BusyTimeout: time.Microsecond})
+	if err != nil {
+		t.Fatalf("open contender: %v", err)
+	}
+	defer contender.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- holder.Write(ctx, func(tx *sql.Tx) error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	<-started
+	start := time.Now()
+	err = contender.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO probe (x) VALUES (1)`)
+		return err
+	})
+	elapsed := time.Since(start)
+	close(release)
+	if holderErr := <-done; holderErr != nil {
+		t.Fatalf("holder: %v", holderErr)
+	}
+	if err == nil || !db.IsBusy(err) || !errors.Is(err, storage.ErrBusy) {
+		t.Fatalf("sub-ms contender = %v, want typed busy", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("sub-ms busy wait took %s; the timeout was rounded up", elapsed)
+	}
+}
+
+// TestBusyWriteThroughLogStore proves the production append path returns the
+// retryable storage error when another connection holds the write lock.
+func TestBusyWriteThroughLogStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "busy-append.db")
+	ctx := t.Context()
+	logStore, err := sqlitelogstore.OpenLog(ctx, sqlitelogstore.LogOptions{
+		Path: path, BusyTimeout: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("open log: %v", err)
+	}
+	defer logStore.Close()
+	holder, err := db.Open(ctx, db.Options{Path: path, BusyTimeout: 150 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("open holder: %v", err)
+	}
+	defer holder.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- holder.Write(ctx, func(tx *sql.Tx) error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	<-started
+	_, err = logStore.Append(ctx, "busy-tenant", []store.Record{{
+		Seq: 1, Type: "probe", Payload: []byte(`{"n":1}`),
+	}}, 0)
+	close(release)
+	if holderErr := <-done; holderErr != nil {
+		t.Fatalf("holder: %v", holderErr)
+	}
+	if !errors.Is(err, storage.ErrBusy) {
+		t.Fatalf("busy append = %v, want storage.ErrBusy", err)
+	}
+}
+
+// TestAckGuardsLease proves a settlement whose lease changed after the row read
+// is refused, for the outbox and a schedule.
+func TestAckGuardsLease(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ack.db")
+	ctx := t.Context()
+	store, err := sqliteadapter.OpenSync(ctx, sqliteadapter.SyncOptions{Path: path})
+	if err != nil {
+		t.Fatalf("open sync: %v", err)
+	}
+	defer store.Close()
+	tenant := "ack-tenant"
+	key := boardsync.Key("slack")
+	event := boardsync.BoardEvent{ID: 1, Type: boardsync.BoardMessagePosted, Thread: 100}
+	message := boardsync.Message{
+		ID: 100, Thread: 100, Channel: "support", Text: "root",
+		Actor: "local:user:alice", ActorName: "Alice", Verified: true,
+	}
+	target := boardsync.ResolvedTarget{
+		Key: key, Platform: "slack", Channel: "C0123", Thread: "C0123:T1",
+		Kind: boardsync.TargetThread,
+	}
+	if _, err := store.EnqueueOutbox(ctx, tenant, key, event, message, []boardsync.ResolvedTarget{target}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	jobs, err := store.LeaseOutbox(ctx, tenant, []boardsync.Key{key}, 1, "worker")
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("lease: %+v, %v", jobs, err)
+	}
+	// Rotate the token behind the store's back; the settlement must not land.
+	raw, err := db.Open(ctx, db.Options{Path: path})
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer raw.Close()
+	if err := raw.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE board_sync_outbox SET lease_token = 'rotated'
+			WHERE tenant_id = ? AND delivery_id = ?`, tenant, jobs[0].ID)
+		return err
+	}); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if _, err := store.AckOutbox(ctx, tenant, jobs[0].ID, jobs[0].Lease, nil, nil); !errors.Is(err, syncstore.ErrLeaseLost) {
+		t.Fatalf("ack with rotated token = %v, want ErrLeaseLost", err)
+	}
+}
+
+// TestLockTargetIsProcessWide proves two SyncStore values on one file share
+// the target lock, while a different file has an independent lock.
+func TestLockTargetIsProcessWide(t *testing.T) {
+	dir := t.TempDir()
+	first, err := sqliteadapter.OpenSync(t.Context(), sqliteadapter.SyncOptions{Path: filepath.Join(dir, "one.db")})
+	if err != nil {
+		t.Fatalf("open first: %v", err)
+	}
+	defer first.Close()
+	second, err := sqliteadapter.OpenSync(t.Context(), sqliteadapter.SyncOptions{Path: filepath.Join(dir, "one.db")})
+	if err != nil {
+		t.Fatalf("open second: %v", err)
+	}
+	defer second.Close()
+	target := boardsync.ResolvedTarget{
+		Key: "slack", Platform: "slack", Channel: "C1", Thread: "C1:T1",
+		Kind: boardsync.TargetThread,
+	}
+	release, err := first.LockTarget(t.Context(), "t1", "slack", target)
+	if err != nil {
+		t.Fatalf("first lock: %v", err)
+	}
+	acquired := make(chan struct{})
+	go func() {
+		secondRelease, err := second.LockTarget(t.Context(), "t1", "slack", target)
+		if err != nil {
+			t.Errorf("second lock: %v", err)
+			return
+		}
+		close(acquired)
+		secondRelease()
+	}()
+	select {
+	case <-acquired:
+		t.Fatal("two store objects on one file acquired the same target lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-acquired:
+	case <-time.After(time.Second):
+		t.Fatal("the second lock was never acquired after release")
+	}
+
+	other, err := sqliteadapter.OpenSync(t.Context(), sqliteadapter.SyncOptions{Path: filepath.Join(dir, "two.db")})
+	if err != nil {
+		t.Fatalf("open other: %v", err)
+	}
+	defer other.Close()
+	otherRelease, err := other.LockTarget(t.Context(), "t1", "slack", target)
+	if err != nil {
+		t.Fatalf("other file lock: %v", err)
+	}
+	otherRelease()
+}
+
+// TestAckScheduleGuardsLease is the schedule half of the settlement guard: a
+// lease token rotated after the row read cannot be acked.
+func TestAckScheduleGuardsLease(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ack-schedule.db")
+	ctx := t.Context()
+	schedules, err := sqliteadapter.OpenAutomation(ctx, sqliteadapter.AutomationOptions{Path: path})
+	if err != nil {
+		t.Fatalf("open automation: %v", err)
+	}
+	defer schedules.Close()
+	tenant := "ack-schedule-tenant"
+	created, err := schedules.CreateSchedule(ctx, automation.Schedule{
+		Tenant: tenant, Channel: "work", Text: "hello",
+		Creator: "local:user:alice", NextRunAt: time.Now().UTC().Add(-time.Second),
+	})
+	if err != nil {
+		t.Fatalf("create schedule: %v", err)
+	}
+	leased, err := schedules.LeaseSchedules(ctx, tenant, 1, "worker")
+	if err != nil || len(leased) != 1 {
+		t.Fatalf("lease schedule: %+v, %v", leased, err)
+	}
+	raw, err := db.Open(ctx, db.Options{Path: path})
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer raw.Close()
+	if err := raw.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE board_schedules SET lease_token = 'rotated'
+			WHERE tenant_id = ? AND schedule_id = ?`, tenant, created.ID)
+		return err
+	}); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if _, err := schedules.AckSchedule(ctx, tenant, created.ID, leased[0].Lease, automation.ScheduleResult{
+		Outcome: automation.ScheduleSent, At: time.Now().UTC(),
+	}); !errors.Is(err, automation.ErrLeaseLost) {
+		t.Fatalf("ack with rotated token = %v, want ErrLeaseLost", err)
+	}
+}
+
+// TestUniqueConstraintAttribution proves the adapter can identify the partial
+// unique index that rejected a row from SQLite's column signature, and does not
+// mistake a primary-key violation for it.
+func TestUniqueConstraintAttribution(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "unique.db")
+	handle, err := db.Open(t.Context(), db.Options{Path: path})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer handle.Close()
+	if err := handle.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `
+			CREATE TABLE probe (id TEXT PRIMARY KEY, thread TEXT);
+			CREATE UNIQUE INDEX probe_thread ON probe (thread) WHERE id IS NOT NULL`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO probe (id, thread) VALUES ('a', 't')`)
+		return err
+	}); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	_, err = handle.SQL().ExecContext(t.Context(), `INSERT INTO probe (id, thread) VALUES ('b', 't')`)
+	if !db.IsUniqueConstraint(err, "probe_thread", "probe.thread") {
+		t.Fatalf("unique index error = %v", err)
+	}
+	if db.IsUniqueConstraint(err, "another_index", "probe.id") {
+		t.Fatalf("error %v was attributed to another constraint", err)
+	}
+	_, primaryKeyErr := handle.SQL().ExecContext(t.Context(), `INSERT INTO probe (id, thread) VALUES ('a', 'other')`)
+	if db.IsUniqueConstraint(primaryKeyErr, "probe_thread", "probe.thread") {
+		t.Fatalf("primary-key error %v was attributed to the thread index", primaryKeyErr)
 	}
 }

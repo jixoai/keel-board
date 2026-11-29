@@ -36,8 +36,8 @@ type automationFlags struct {
 func registerAutomationFlags(flags *flag.FlagSet) *automationFlags {
 	cfg := &automationFlags{}
 	flags.StringVar(&cfg.tenant, "automation-tenant", "default", "the board tenant watchers and schedules serve")
-	flags.StringVar(&cfg.dsn, "automation-dsn", "", "PostgreSQL DSN for automation state; empty uses KEEL_AUTOMATION_DSN, --dsn, or memory")
-	flags.StringVar(&cfg.schema, "automation-schema", "", "schema for the automation tables; empty uses the database default")
+	flags.StringVar(&cfg.dsn, "automation-dsn", "", "DSN for automation state (postgres:// or sqlite:/path); empty uses KEEL_AUTOMATION_DSN then the board backend")
+	flags.StringVar(&cfg.schema, "automation-schema", "", "PostgreSQL schema for the automation tables; empty uses the database default")
 	flags.DurationVar(&cfg.poll, "automation-poll", time.Second, "how long an idle automation worker waits between passes")
 	flags.DurationVar(&cfg.lease, "automation-lease", automation.DefaultLeaseTTL, "how long a worker holds a delivery or schedule lease")
 	flags.DurationVar(&cfg.actionTimeout, "automation-action-timeout", 2*time.Minute, "how long one watcher action may run before it is retried (must be shorter than the lease)")
@@ -63,6 +63,58 @@ type automationRuntime struct {
 func (r *automationRuntime) options(logger *slog.Logger) *server.AutomationOptions {
 	return &server.AutomationOptions{
 		Store: r.store, Actions: r.registry, Bots: r.bots, Logger: logger,
+	}
+}
+
+// openAutomationStore opens the automation backend for its profile. The
+// declared capability preflight runs before OpenAutomation, so a
+// cluster-profile SQLite refusal creates no database file and applies no
+// migration.
+func openAutomationStore(ctx context.Context, cfg storeConfig, profile assemblyProfile, schema string, lease time.Duration) (automation.Store, func(), string, error) {
+	if schema != "" && cfg.Dialect != storePostgres {
+		return nil, nil, "", fmt.Errorf("--automation-schema applies only to PostgreSQL, not %s", cfg.Dialect)
+	}
+	switch cfg.Dialect {
+	case storeMemory:
+		memory, err := automation.NewMemory(automation.Config{LeaseTTL: lease})
+		if err != nil {
+			return nil, nil, "", err
+		}
+		return memory, func() {}, "memory", nil
+	case storePostgres:
+		if err := preflightProfile(storePostgres, backendService, "postgres automation", profile); err != nil {
+			return nil, nil, "", err
+		}
+		postgres, err := pgadapter.OpenAutomation(ctx, pgadapter.AutomationOptions{
+			DSN: cfg.DSN, SearchPath: schema,
+			Config: automation.Config{LeaseTTL: lease},
+		})
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if err := requireAdapterCapabilities(postgres, profile); err != nil {
+			postgres.Close()
+			return nil, nil, "", profileError("postgres automation", profile, err)
+		}
+		return postgres, postgres.Close, "postgres", nil
+	case storeSQLite:
+		if err := preflightProfile(storeSQLite, backendService, "sqlite automation", profile); err != nil {
+			return nil, nil, "", err
+		}
+		sqliteStore, err := sqliteadapter.OpenAutomation(ctx, sqliteadapter.AutomationOptions{
+			Path: cfg.DSN, BusyTimeout: cfg.BusyTimeout,
+			Config: automation.Config{LeaseTTL: lease},
+		})
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if err := requireAdapterCapabilities(sqliteStore, profile); err != nil {
+			sqliteStore.Close()
+			return nil, nil, "", profileError("sqlite automation", profile, err)
+		}
+		return sqliteStore, sqliteStore.Close, cfg.String(), nil
+	default:
+		return nil, nil, "", fmt.Errorf("unexpected automation dialect %q", cfg.Dialect)
 	}
 }
 
@@ -101,48 +153,9 @@ func buildAutomation(ctx context.Context, flags *automationFlags, boardCfg store
 		}
 	}
 	schema := strings.TrimSpace(flags.schema)
-	if schema != "" && cfg.Dialect != storePostgres {
-		return nil, fmt.Errorf("--automation-schema applies only to PostgreSQL, not %s", cfg.Dialect)
-	}
-	var (
-		store      automation.Store
-		closeStore func()
-	)
-	switch cfg.Dialect {
-	case storeMemory:
-		memory, err := automation.NewMemory(automation.Config{LeaseTTL: lease})
-		if err != nil {
-			return nil, err
-		}
-		store, closeStore = memory, func() {}
-	case storePostgres:
-		postgres, err := pgadapter.OpenAutomation(ctx, pgadapter.AutomationOptions{
-			DSN: cfg.DSN, SearchPath: schema,
-			Config: automation.Config{LeaseTTL: lease},
-		})
-		if err != nil {
-			return nil, err
-		}
-		if err := requireAdapterCapabilities(postgres, profile); err != nil {
-			postgres.Close()
-			return nil, profileError("postgres automation", profile, err)
-		}
-		store, closeStore = postgres, postgres.Close
-	case storeSQLite:
-		sqliteStore, err := sqliteadapter.OpenAutomation(ctx, sqliteadapter.AutomationOptions{
-			Path: cfg.DSN, BusyTimeout: cfg.BusyTimeout,
-			Config: automation.Config{LeaseTTL: lease},
-		})
-		if err != nil {
-			return nil, err
-		}
-		if err := requireAdapterCapabilities(sqliteStore, profile); err != nil {
-			sqliteStore.Close()
-			return nil, profileError("sqlite automation", profile, err)
-		}
-		store, closeStore = sqliteStore, sqliteStore.Close
-	default:
-		return nil, fmt.Errorf("board: unexpected automation dialect %q", cfg.Dialect)
+	store, closeStore, _, err := openAutomationStore(ctx, cfg, profile, schema, lease)
+	if err != nil {
+		return nil, err
 	}
 	registry, err := automation.NewRegistryWith(automation.PostAction{})
 	if err != nil {

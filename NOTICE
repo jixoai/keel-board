@@ -9,3 +9,10 @@ This product is a Go translation of the vercel/board standard:
 
 The protocol, task/claim/thread semantics and sync design are derived from
 that work; this repository is an independent Go implementation for keel.
+
+This product includes modernc.org/sqlite v1.63.0, a pure-Go translation of
+SQLite, and SQLite itself:
+  https://gitlab.com/cznic/sqlite
+  https://www.sqlite.org/copyright.html
+  modernc.org/sqlite is licensed under the BSD 3-Clause License.
+  SQLite is in the public domain.

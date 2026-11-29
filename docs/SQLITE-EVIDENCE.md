@@ -1,10 +1,46 @@
 # SQLite storage adapter — evidence
 
 Branch: `feat/sqlite-storage` (worktree `/tmp/keel-board-sqlite`, based on
-`3d6115b`).
+`3d6115b`). This evidence covers the follow-up review commit on top of the
+first SQLite adapter commit.
 
 Environment: macOS 27.2.0 arm64, Go 1.27.4, `modernc.org/sqlite v1.63.0`,
-PostgreSQL 18 on `127.0.0.1:5432` for the regression run.
+PostgreSQL 18.7 on `127.0.0.1:5432` for the regression run.
+
+## Review fixes in this commit
+
+- P1 file permissions: the adapter creates the database with
+  `O_CREATE|O_RDWR` at `0600`, chmods it to `0600` on every open, resolves the
+  path to absolute before the DSN, and re-applies `0600` to existing
+  `-wal`/`-shm` sidecars after a commit. A test opens a 0644 file and asserts
+  the database and both sidecars are `0600` while live. `docs/SQLITE.md`
+  requires a `0700` directory and explains the Windows ACL caveat.
+- Cluster refusal happens before open: each adapter exposes
+  `DeclaredCapabilities()`, and the assembly gate reads it before
+  `OpenLog`/`OpenAudit`/`OpenSync`/`OpenAutomation`. Tests assert a cluster
+  refusal creates no file for all four.
+- Memory requires `--dev`: `board serve` without a DSN and without `--dev`
+  fails; `--dev` with a DSN fails; a real backend never falls back to memory.
+- `SetMaxOpenConns(8)`/`SetMaxIdleConns(8)` replaces the unlimited pool.
+- Busy errors are wrapped in `storage.ErrBusy`; the HTTP layer maps it to 503
+  `unavailable`; workers retry. Tests cover a sub-millisecond timeout, the
+  production `Append` path, and the HTTP 503.
+- Settlement updates repeat the lease token and expiry in the `UPDATE`
+  (`AckInbox`, `AckOutbox`, `AckDelivery`, `AckSchedule`), and a zero-row
+  update is `ErrLeaseLost`. Tests rotate the token behind the store's back.
+- `LockTarget` uses a package-level registry keyed by absolute database path,
+  so two `SyncStore` values on one file share the lock. A test proves it.
+- Unique mapping names the thread index's column signature; a primary-key or
+  another unique violation is not mislabeled. A test proves attribution.
+- SQLite DSNs are case-insensitive in the scheme (`SQLITE:`, `FILE:`), reject
+  `://`, `#`, and query parameters, and resolve relative paths to absolute.
+- `PRAGMA application_id = 0x6b65656c ("keel")` and `PRAGMA user_version = 4`
+  are written/checked. Foreign IDs, foreign tables with no identity, and newer
+  generations are refused. Tests cover fresh stamping, foreign, and newer.
+- Stale PostgreSQL-only help/docs were updated; `NOTICE` credits
+  `modernc.org/sqlite` (BSD-3-Clause) and SQLite (public domain);
+  `docs/SQLITE.md` notes the roughly 6 MB binary growth and the separate-binary
+  option that is not implemented.
 
 ## Commands and exit codes
 
@@ -12,148 +48,75 @@ PostgreSQL 18 on `127.0.0.1:5432` for the regression run.
 | --- | --- | --- |
 | `gofmt -l .` | 0 | no output |
 | `go vet ./...` | 0 | no output |
+| `git diff --check` | 0 | no whitespace errors |
 | `CGO_ENABLED=0 KEEL_BOARD_SKIP_POSTGRES=1 go test -count=1 ./...` | 0 | every package `ok`; PostgreSQL tests skipped explicitly |
 | `CGO_ENABLED=0 KEEL_BOARD_SKIP_POSTGRES=1 go test -race -count=1 ./...` | 0 | every package `ok` |
-| `go test -count=1 -run 'TestStorageSQLite\|TestSQLiteBoundary' -v ./sqliteadapter/` | 0 | `PASS` (conformance + boundary) |
-| `KEEL_BOARD_TEST_DSN='postgres://kzf@127.0.0.1:5432/postgres?sslmode=disable' go test -count=1 ./...` | 0 | 22 packages `ok`, no failures (e.g. `store` 167s, `syncstore` 248s); SQLite and PostgreSQL both exercised |
-| `git diff --check` | 0 | no whitespace errors |
+| `go test -count=1 -run 'TestStorageSQLite\|TestSQLiteBoundary' -v ./sqliteadapter/` | 0 | `TestSQLiteBoundary` PASS, `TestStorageSQLite` PASS |
+| `KEEL_BOARD_TEST_DSN='postgres://kzf@127.0.0.1:5432/postgres?sslmode=disable' go test -count=1 ./...` | 0 | 22 packages `ok`, no failures (`store` 93.0s, `syncstore` 133.3s) |
 
-Full logs: `/tmp/keel-sqlite-test-nopg.log`,
-`/tmp/keel-sqlite-race-nopg.log`, `/tmp/keel-sqlite-test-pg.log`.
+Logs: `/tmp/keel-sqlite-final-nopg.log`, `/tmp/keel-sqlite-final-race.log`,
+`/tmp/keel-sqlite-conformance2.log`, `/tmp/keel-sqlite-test-pg2.log`.
 
-The SQLite-only job is also defined in `.github/workflows/ci.yml` (`sqlite`,
-`ubuntu-latest`, `CGO_ENABLED=0`, `KEEL_BOARD_SKIP_POSTGRES=1`); the existing
-self-hosted macOS job runs the full matrix with a PostgreSQL DSN.
-
-## Conformance output (SQLite)
+## CLI smoke
 
 ```
---- PASS: TestStorageSQLite/sqlite/capabilities_are_explicit
---- PASS: TestStorageSQLite/sqlite/append_log_contract
-    --- PASS: .../store_handles_share_the_log
-    --- PASS: .../append_load_history
-    --- PASS: .../conditional_append
-    --- PASS: .../idempotency
-    --- PASS: .../message_thread
-    --- PASS: .../idempotent_post
-    --- PASS: .../concurrent_claim
-    --- PASS: .../tenant_isolation
-    --- PASS: .../unknown_event
-    --- PASS: .../sse_cursor
-    --- PASS: .../seams
---- PASS: TestStorageSQLite/sqlite/sync_lease_and_health
---- PASS: TestStorageSQLite/sqlite/automation_lease
---- PASS: TestStorageSQLite/sqlite/audit
-```
-
-The same suite runs over memory and PostgreSQL; the adapter test declares
-`CrossProcessLeases=false`, and the suite asserts `Require` returns
-`storage.ErrUnsupported`.
-
-The sync and automation domain suites also run their SQLite subtests:
-`go test -v -run TestLockTargetSerializesOneTarget ./syncstore` shows
-`memory`, `postgres` (skipped without DSN), and `sqlite` PASS; the `withStores`
-helpers in `syncstore/helpers_test.go` and `automation/store_test.go` add the
-SQLite backend to every contract test in those packages.
-
-## CLI smoke (single process, durability across restart)
-
-Script (run from the worktree; binary built into the temp dir):
-
-```sh
-DIR=$(mktemp -d /tmp/keel-sqlite-evidence.XXXXXX)
-BIN=$DIR/board; go build -o "$BIN" ./cmd/board
-PORT=13757; DB="$DIR/board.db"
-start() { "$BIN" serve --store sqlite --profile single --dsn "sqlite:$DB" \
-  --addr 127.0.0.1:$PORT --automation-poll 50ms >"$DIR/server-$1.log" 2>&1 & PID=$!; }
-start first; # wait for GET /v1/board
-curl -X POST .../v1/board/messages -H 'content-type: application/json' \
-  -H 'X-Board-Actor: local:user:alice' -d '{"channel":"support","text":"sqlite smoke"}'
-kill -TERM $PID; wait $PID
-start second; # GET /v1/board/messages?channel=support
-kill -TERM $PID; wait $PID
-```
-
-Observed:
-
-```
-ready
-post_id=2
-server1_exit=0
-ready
-restart_text_present=yes
-server2_exit=0
-board
-board.db
-server-first.log
-server-second.log
-```
-
-The `-wal`/`-shm` files were absent after the clean shutdown (checkpointed), and
-the message posted before the restart was returned afterward.
-
-## Cluster profile refuses SQLite (fail closed)
-
-```
-$ board serve --store sqlite --dsn sqlite:/tmp/board.db
+$ board serve --store sqlite --dsn sqlite:/tmp/.../cluster.db
 board: sqlite does not satisfy the cluster assembly (use --profile single for one process): storage: capability is not supported: cross_process_leases
+$ echo $?
+1
+cluster_file=absent
+
+$ board serve
+board: the memory store is development-only; pass --dev (or a durable --dsn)
+$ echo $?
+1
+
+$ board serve --dev --dsn sqlite:/tmp/.../x.db
+board: --dev selects the in-memory store; omit --dsn
 $ echo $?
 1
 ```
 
-The error wraps `storage.ErrUnsupported`; `errors.Is` in
-`cmd/board/storeconfig_test.go` asserts both the typed error and the operator
-hint. The same gate covers the audit, sync and automation adapters.
+Single-process SQLite server, one post, then shutdown:
+
+```
+-rw------- board.db
+-rw------- board.db-wal
+-rw------- board.db-shm
+server_exit=0
+
+$ board rebuild --dsn sqlite:/tmp/.../board.db
+default: head=2 digest=dad4c2e... consistent=true
+rebuild_exit=0
+```
+
+`board serve --dev` (in-memory) also started, answered the discovery route,
+and exited 0 on SIGTERM.
 
 ## Implemented vs deferred
 
-Implemented:
+Implemented: full SQLite log/sync/audit/automation adapter on
+`modernc.org/sqlite`; owned schema and migrations; WAL, `synchronous=FULL`,
+foreign keys, busy timeout, `BEGIN IMMEDIATE`; tenant predicates on every
+statement; capabilities (`Durable`, `Migrations`, `CrossProcessLeases=false`,
+`ListenNotify=false`); cluster/single profiles with a pre-open gate; `--dev`
+memory mode; durable busy/503 mapping; process-wide target lock registry;
+database identity and generation checks; private file modes; documentation,
+evidence and CI.
 
-- `sqliteadapter/db`: pure-Go SQLite connection policy (WAL,
-  `synchronous=FULL`, `foreign_keys=1`, `busy_timeout`, `_txlock=immediate`),
-  verification read back at open, typed `IsBusy`/`IsUnique`.
-- `sqliteadapter/schema`: embedded migrations 0001–0004, ledger table,
-  idempotent and concurrent open, audit-only migration.
-- `sqliteadapter/logstore`: all `store` interfaces (Load/Append/History/Head/
-  Wait/Request/Integrity/Tenants), transactional head compare-and-set and keyed
-  idempotency.
-- `sqliteadapter`: sync (`Store`, `KeyOutboxDepth`), audit (`Store`),
-  automation (`Store`, `StatsReader`), tenant predicates on every statement,
-  JSON/TIME/BLOB conversions, in-process `LockTarget`.
-- Assembly: `--store auto|postgres|sqlite|memory`; `--profile cluster|single`;
-  typed capability gate; no memory fallback when a DSN is set; schema flags
-  refused for SQLite; `--sqlite-busy-timeout`; `board rebuild` on SQLite.
-- Tests: conformance, migrations idempotence/concurrency, WAL/busy policy,
-  typed busy timeout, reconnect durability, concurrent appends across handles,
-  single-winner lease across handles, audit-only migration, boundary proof,
-  profile gate. SQLite subtests added to the syncstore/automation/audit
-  contract suites.
-- Docs and CI: `README.md`, `docs/STORAGE.md`, `docs/SQLITE.md`, SQLite CI job.
-
-Deferred / not claimed:
-
-- Cross-process SQLite. `CrossProcessLeases=false`; cluster profile rejects it.
-  Two `--profile single` processes on one file are unsupported. Target locks are
-  process-local.
-- Row-level security. SQLite has none; tenant isolation is application
-  predicates only.
-- LISTEN/NOTIFY. Head polling only; `ListenNotify=false`.
-- Keel-side selection. Keel's `internal/boardintegration` still opens
-  PostgreSQL; selecting SQLite there is a follow-up and is not claimed.
-- Replication, failover, point-in-time recovery. Backups are file-level
-  (`.backup` / `VACUUM INTO` / cold copy).
-- PostgreSQL-only types/features (jsonb, arrays, RLS, advisory locks) are not
-  emulated; the SQLite schema is native.
+Deferred / not claimed: cross-process SQLite (`CrossProcessLeases=false`; the
+cluster profile rejects it and no file is created); RLS (none); LISTEN/NOTIFY;
+Keel-side SQLite selection (not wired); replication/failover/PITR;
+PostgreSQL-only types and advisory-lock semantics; PostgreSQL performance
+parity.
 
 ## Residual risks
 
-- Write throughput is one commit at a time. A write burst longer than
-  `busy_timeout` surfaces `SQLITE_BUSY`; workers retry per policy.
-- The file must live on a local filesystem with working SQLite locking. Network
-  filesystems are unsupported.
-- A tenant predicate is the only isolation boundary; a future adapter method
-  that omits it would leak rows without a database error. Review is required.
-- `LockTarget` serializes only within one adapter process. A second process
-  bypassing the cluster gate is an operator error, not a supported mode.
-- The adapter does not claim PostgreSQL parity. The conformance and domain
-  suites cover semantics, not performance or multi-node behavior.
+- One writer. A write burst longer than `busy_timeout` surfaces
+  `storage.ErrBusy` (503/retry), not a lost write.
+- Local filesystem only. Network filesystems are unsupported.
+- Tenant isolation is application predicates only; SQLite has no RLS backstop.
+- Single process only. Target locks are process-wide, not host-wide. Two
+  `--profile single` processes on one file are unsupported.
+- Unix files are `0600`; the directory must be `0700`. Windows relies on ACLs.
+- The pure-Go driver adds roughly 6 MB to the binary; packaging is not split.

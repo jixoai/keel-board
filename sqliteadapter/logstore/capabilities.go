@@ -15,3 +15,7 @@ var logCapabilitiesValue = storage.Capabilities{
 }
 
 func logCapabilities() storage.Capabilities { return logCapabilitiesValue }
+
+// DeclaredCapabilities states the SQLite log's guarantees without opening or
+// migrating a file.
+func DeclaredCapabilities() storage.Capabilities { return logCapabilities() }

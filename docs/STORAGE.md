@@ -41,6 +41,10 @@ polls the head at a fixed interval. If PostgreSQL LISTEN/NOTIFY is added, it
 belongs in `pgadapter/logstore` and the capability becomes true; no domain
 package changes.
 
+`storage.ErrBusy` is the retryable lock timeout an adapter may return. SQLite
+wraps `SQLITE_BUSY` in it; the HTTP layer answers 503 `unavailable` and workers
+retry. It is distinct from a capability: every durable adapter can be busy.
+
 SQLite's `CrossProcessLeases=false` is deliberate, not a gap to paper over.
 Its write transactions and in-process target lock are correct for one process;
 a cluster assembly must reject it rather than assume the file is a shared lease
@@ -97,11 +101,16 @@ The command prints nothing. `TestStorageBoundary` in
 
 A deployment that selects a weaker adapter fails at startup with a typed
 `storage.ErrUnsupported`; the error preserves `errors.Is` and names the operator
-fix. `--store sqlite` under the default cluster profile therefore refuses to
-start; `--profile single` is required.
+fix. The gate reads the adapter's declared capabilities *before* opening it, so
+`--store sqlite` under the default cluster profile refuses before creating or
+migrating a database file. `--profile single` is required for SQLite.
+
+Memory is not a profile. The in-memory store needs the explicit `--dev` flag,
+is refused together with a DSN, and is never a fallback for a durable backend.
 
 `board rebuild` is an offline single-process reader and uses the single-profile
-contract (durable + migrations, no leases).
+contract (durable + migrations, no leases). It opens the database read-write for
+migrations and WAL policy, but appends no event.
 
 Keel's `internal/boardintegration` still opens PostgreSQL and requires the
 cluster capabilities. Wiring the Keel mount to select SQLite is a follow-up, not

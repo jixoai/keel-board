@@ -41,7 +41,10 @@ func OpenAutomation(ctx context.Context, opts AutomationOptions) (*Automation, e
 	if err != nil {
 		return nil, err
 	}
-	handle, err := db.Open(ctx, db.Options{Path: opts.Path, BusyTimeout: opts.BusyTimeout})
+	handle, err := db.Open(ctx, db.Options{
+		Path: opts.Path, BusyTimeout: opts.BusyTimeout,
+		ApplicationID: schema.ApplicationID, MaxUserVersion: schema.UserVersion,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +498,9 @@ func (p *Automation) LeaseDeliveries(ctx context.Context, tenant string, limit i
 	return out, nil
 }
 
-// AckDelivery implements Store.
+// AckDelivery implements Store. Every settlement UPDATE repeats the lease
+// token and expiry, so a lease that changed after the row read cannot be
+// settled; a zero-row update is ErrLeaseLost.
 func (p *Automation) AckDelivery(ctx context.Context, tenant, watcherID string, eventSeq uint64, lease string, jobErr error) (AckResult, error) {
 	var result AckResult
 	err := p.write(ctx, tenant, func(tx *sql.Tx) error {
@@ -522,12 +527,17 @@ func (p *Automation) AckDelivery(ctx context.Context, tenant, watcherID string, 
 			return ErrLeaseLost
 		}
 		if jobErr == nil {
-			if _, err := tx.ExecContext(ctx, `
+			updated, err := tx.ExecContext(ctx, `
 				UPDATE board_watch_deliveries
 				SET state = 'done', lease_owner = '', lease_token = '', lease_until = NULL,
 					updated_at = ?, completed_at = ?
-				WHERE tenant_id = ? AND watcher_id = ? AND event_seq = ?`,
-				at, at, tenant, watcherID, int64(eventSeq)); err != nil {
+				WHERE tenant_id = ? AND watcher_id = ? AND event_seq = ?
+					AND state = 'leased' AND lease_token = ? AND lease_until > ?`,
+				at, at, tenant, watcherID, int64(eventSeq), lease, at)
+			if err != nil {
+				return err
+			}
+			if err := expectLeaseUpdate(updated); err != nil {
 				return err
 			}
 			result = AckResult{State: StateDone, Attempts: attempts, Acked: true}
@@ -536,26 +546,36 @@ func (p *Automation) AckDelivery(ctx context.Context, tenant, watcherID string, 
 		attempts++
 		code := ErrorCode(jobErr)
 		if IsPermanent(jobErr) || attempts >= p.cfg.Retry.MaxAttempts {
-			if _, err := tx.ExecContext(ctx, `
+			updated, err := tx.ExecContext(ctx, `
 				UPDATE board_watch_deliveries
 				SET state = 'dead', attempts = ?, last_error = ?,
 					lease_owner = '', lease_token = '', lease_until = NULL,
 					updated_at = ?, completed_at = ?
-				WHERE tenant_id = ? AND watcher_id = ? AND event_seq = ?`,
-				attempts, code, at, at, tenant, watcherID, int64(eventSeq)); err != nil {
+				WHERE tenant_id = ? AND watcher_id = ? AND event_seq = ?
+					AND state = 'leased' AND lease_token = ? AND lease_until > ?`,
+				attempts, code, at, at, tenant, watcherID, int64(eventSeq), lease, at)
+			if err != nil {
+				return err
+			}
+			if err := expectLeaseUpdate(updated); err != nil {
 				return err
 			}
 			result = AckResult{State: StateDead, Attempts: attempts, Dead: true}
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `
+		updated, err := tx.ExecContext(ctx, `
 			UPDATE board_watch_deliveries
 			SET state = 'pending', attempts = ?, last_error = ?, next_at = ?,
 				lease_owner = '', lease_token = '', lease_until = NULL,
 				updated_at = ?, completed_at = NULL
-			WHERE tenant_id = ? AND watcher_id = ? AND event_seq = ?`,
+			WHERE tenant_id = ? AND watcher_id = ? AND event_seq = ?
+				AND state = 'leased' AND lease_token = ? AND lease_until > ?`,
 			attempts, code, at+p.cfg.Retry.Delay(attempts).Microseconds(),
-			at, tenant, watcherID, int64(eventSeq)); err != nil {
+			at, tenant, watcherID, int64(eventSeq), lease, at)
+		if err != nil {
+			return err
+		}
+		if err := expectLeaseUpdate(updated); err != nil {
 			return err
 		}
 		result = AckResult{State: StatePending, Attempts: attempts, Retried: true}
@@ -1212,7 +1232,8 @@ func (p *Automation) LeaseSchedules(ctx context.Context, tenant string, limit in
 	return out, nil
 }
 
-// AckSchedule implements Store.
+// AckSchedule implements Store. The settlement UPDATE repeats the lease token
+// and expiry, so a lease that changed after the row read cannot be settled.
 func (p *Automation) AckSchedule(ctx context.Context, tenant, id, lease string, result ScheduleResult) (Schedule, error) {
 	var stored Schedule
 	err := p.write(ctx, tenant, func(tx *sql.Tx) error {
@@ -1293,9 +1314,13 @@ func (p *Automation) AckSchedule(ctx context.Context, tenant, id, lease string, 
 				cancel_reason = ?, next_run_at = ?, completed_at = ?,
 				lease_owner = '', lease_token = '', lease_until = NULL, updated_at = ?
 			WHERE tenant_id = ? AND schedule_id = ?
+				AND lease_token = ? AND lease_until > ?
 			RETURNING `+scheduleColumns,
 			status, sent, attempts, lastError, cancelReason, db.Micros(nextRunAt),
-			completedMicros, db.Micros(now), tenant, id))
+			completedMicros, db.Micros(now), tenant, id, lease, db.Micros(now)))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrLeaseLost
+		}
 		return err
 	})
 	if err != nil {

@@ -1,14 +1,18 @@
 // Command board runs a phase-1 Keel board: the message, channel, task, claim,
 // needs, label and event-feed core over HTTP.
 //
-//	board serve --addr 127.0.0.1:8790
+//	board serve --dev --addr 127.0.0.1:8790
 //	board serve --dsn 'postgres://user:pass@host/db?sslmode=disable'
+//	board serve --store sqlite --profile single --dsn sqlite:/var/lib/keel/board.db
 //
-// Without --dsn the log lives in memory and is lost when the process exits.
-// With --dsn it lives in PostgreSQL, and a restart replays it. Processes
-// sharing a DSN see each other's writes within --freshness (one second by
-// default): a board rechecks the store's head at that interval, not per
-// request, and a write that loses a race catches up and decides again once.
+// --dev is the explicit in-memory store: it is lost when the process exits.
+// A --dsn selects PostgreSQL or SQLite and a restart replays the log.
+// --profile cluster (default) requires cross-process leases and is the
+// PostgreSQL multi-process assembly; --profile single is one process and is
+// required for SQLite. Processes sharing a PostgreSQL log see each other's
+// writes within --freshness (one second by default): a board rechecks the
+// store's head at that interval, not per request, and a write that loses a race
+// catches up and decides again once.
 //
 // The development server trusts its caller headers (see server.DevActor) and
 // allows every permission. It is for curl smoke tests and local work, never
@@ -75,7 +79,8 @@ func usage() {
 
 Usage:
   board serve [--addr 127.0.0.1:8790] [--store auto|postgres|sqlite|memory]
-              [--profile cluster|single] [--dsn postgres://... | sqlite:/path/board.db]
+              [--profile cluster|single] [--dev]
+              [--dsn postgres://... | sqlite:/path/board.db]
               [--sqlite-busy-timeout 5s] [--freshness 1s] [--blobs <dir>] [--verbose]
               [--audit-dsn postgres://... | sqlite:/path/audit.db]
               [--sync-tenant <tenant>] [--sync-dsn <dsn>] [--sync-schema <schema>]
@@ -88,14 +93,17 @@ Usage:
   board version
 
 --store selects the backend. auto reads the DSN scheme (postgres:// or
-sqlite:/file:); with no DSN the log is in memory (development only, lost on
-exit). It never falls back to memory when a DSN was given.
+sqlite:/file:, case-insensitive); with no DSN the store is memory and --dev is
+required. It never falls back to memory when a DSN was given.
+
+--dev is the explicit in-memory development store. It is refused with a DSN.
 
 --profile is the assembly contract. cluster (default) is multi-process and
 requires Durable, CrossProcessLeases and Migrations; a SQLite adapter declares
-no cross-process leases, so it is refused with a typed storage.ErrUnsupported.
-single is explicit: one process owns the backend, so it requires Durable and
-Migrations but not cross-process leases. Use --profile single with SQLite.
+no cross-process leases, so it is refused with a typed storage.ErrUnsupported
+before any file is created. single is explicit: one process owns the backend, so
+it requires Durable and Migrations but not cross-process leases. Use --profile
+single with SQLite.
 
 board rebuild replays each tenant's durable log into a cold projection and
 prints its digest; a running server rebuilds through
@@ -134,6 +142,9 @@ func openStore(ctx context.Context, cfg storeConfig, profile assemblyProfile) (e
 	case storeMemory:
 		return store.NewMemory(), func() {}, "memory", nil
 	case storePostgres:
+		if err := preflightProfile(storePostgres, backendLog, "postgres", profile); err != nil {
+			return nil, nil, "", err
+		}
 		postgres, err := pglogstore.OpenLogDSN(ctx, cfg.DSN)
 		if err != nil {
 			return nil, nil, "", err
@@ -144,6 +155,9 @@ func openStore(ctx context.Context, cfg storeConfig, profile assemblyProfile) (e
 		}
 		return postgres, postgres.Close, "postgres", nil
 	case storeSQLite:
+		if err := preflightProfile(storeSQLite, backendLog, "sqlite", profile); err != nil {
+			return nil, nil, "", err
+		}
 		sqliteStore, err := sqlitelogstore.OpenLog(ctx, sqlitelogstore.LogOptions{
 			Path: cfg.DSN, BusyTimeout: cfg.BusyTimeout,
 		})
@@ -166,6 +180,9 @@ func openAudit(ctx context.Context, cfg storeConfig, profile assemblyProfile) (a
 	case storeMemory:
 		return audit.NewMemory(), func() {}, "memory", nil
 	case storePostgres:
+		if err := preflightProfile(storePostgres, backendService, "postgres audit", profile); err != nil {
+			return nil, nil, "", err
+		}
 		postgres, err := pgadapter.OpenAudit(ctx, pgadapter.AuditOptions{DSN: cfg.DSN})
 		if err != nil {
 			return nil, nil, "", err
@@ -176,6 +193,9 @@ func openAudit(ctx context.Context, cfg storeConfig, profile assemblyProfile) (a
 		}
 		return postgres, postgres.Close, "postgres", nil
 	case storeSQLite:
+		if err := preflightProfile(storeSQLite, backendService, "sqlite audit", profile); err != nil {
+			return nil, nil, "", err
+		}
 		sqliteStore, err := sqliteadapter.OpenAudit(ctx, sqliteadapter.AuditOptions{
 			Path: cfg.DSN, BusyTimeout: cfg.BusyTimeout,
 		})
@@ -293,7 +313,8 @@ func serve(args []string) error {
 	addr := flags.String("addr", "127.0.0.1:8790", "the address to listen on")
 	storeKind := flags.String("store", "auto", "backend: auto (from --dsn scheme), postgres, sqlite or memory")
 	profileFlag := flags.String("profile", "cluster", "assembly profile: cluster (multi-process, requires cross-process leases) or single (one process; required for sqlite)")
-	dsn := flags.String("dsn", "", "PostgreSQL DSN or SQLite file for the board's log; empty keeps it in memory (development only)")
+	dsn := flags.String("dsn", "", "PostgreSQL DSN or SQLite file for the board's log; empty requires --dev")
+	dev := flags.Bool("dev", false, "use the in-memory store (development only; required when no --dsn is given)")
 	sqliteBusy := flags.Duration("sqlite-busy-timeout", 5*time.Second, "how long a SQLite connection waits for another writer before failing")
 	freshness := flags.Duration("freshness", time.Second, "how stale a shared store cache may be; negative disables the check")
 	blobsDir := flags.String("blobs", "", "directory for attachment files (default: memory)")
@@ -315,6 +336,9 @@ func serve(args []string) error {
 	}
 	auditCfg, err := auxiliaryStore(*auditDSN, *sqliteBusy, boardCfg)
 	if err != nil {
+		return err
+	}
+	if err := validateDevSelection(boardCfg, *dev); err != nil {
 		return err
 	}
 

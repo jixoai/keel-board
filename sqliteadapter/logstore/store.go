@@ -46,7 +46,10 @@ func OpenLogDSN(ctx context.Context, path string) (*LogStore, error) {
 // OpenLog opens path with opts and applies the schema. Migrations are
 // idempotent, so opening a migrated file again changes nothing.
 func OpenLog(ctx context.Context, opts LogOptions) (*LogStore, error) {
-	handle, err := db.Open(ctx, db.Options{Path: opts.Path, BusyTimeout: opts.BusyTimeout})
+	handle, err := db.Open(ctx, db.Options{
+		Path: opts.Path, BusyTimeout: opts.BusyTimeout,
+		ApplicationID: schema.ApplicationID, MaxUserVersion: schema.UserVersion,
+	})
 	if err != nil {
 		return nil, err
 	}

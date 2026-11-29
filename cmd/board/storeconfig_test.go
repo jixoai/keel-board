@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -26,8 +27,10 @@ func TestResolveStoreConfig(t *testing.T) {
 		{name: "auto memory", dialect: storeMemory},
 		{name: "auto postgres", dsn: "postgres://user:pass@localhost:5432/board?sslmode=disable", dialect: storePostgres},
 		{name: "auto sqlite", dsn: "sqlite:/tmp/board.db", dialect: storeSQLite, path: "/tmp/board.db"},
-		{name: "auto sqlite triple slash", dsn: "sqlite:///tmp/board.db", dialect: storeSQLite, path: "/tmp/board.db"},
-		{name: "auto file uri", dsn: "file:/tmp/board.db", dialect: storeSQLite, path: "/tmp/board.db"},
+		{name: "auto sqlite uppercase", dsn: "SQLITE:/tmp/board.db", dialect: storeSQLite, path: "/tmp/board.db"},
+		{name: "auto file uri uppercase", dsn: "FILE:/tmp/board.db", dialect: storeSQLite, path: "/tmp/board.db"},
+		{name: "auto sqlite url form refused", dsn: "sqlite:///tmp/board.db", wantErr: true},
+		{name: "auto sqlite fragment refused", dsn: "sqlite:/tmp/board.db#frag", wantErr: true},
 		{name: "auto plain path", dsn: "board.db", wantErr: true},
 		{name: "auto unknown scheme", dsn: "mysql://localhost/board", wantErr: true},
 		{name: "postgres explicit", kind: "postgres", dsn: "postgresql://localhost/board", dialect: storePostgres},
@@ -133,6 +136,9 @@ func TestSQLiteClusterAssemblyFailsClosed(t *testing.T) {
 	if events != nil || closeStore != nil {
 		t.Fatal("a refused adapter must not leave a handle behind")
 	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a cluster refusal created the database file: %v", err)
+	}
 
 	events, closeStore, name, err := openStore(t.Context(), cfg, profileSingle)
 	if err != nil {
@@ -155,11 +161,52 @@ func TestSQLiteAuditClusterAssemblyFailsClosed(t *testing.T) {
 	if _, _, _, err := openAudit(t.Context(), cfg, profileCluster); !errors.Is(err, storage.ErrUnsupported) {
 		t.Fatalf("cluster sqlite audit error = %v, want ErrUnsupported", err)
 	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a cluster audit refusal created the database file: %v", err)
+	}
 	store, closeStore, _, err := openAudit(t.Context(), cfg, profileSingle)
 	if err != nil || store == nil || closeStore == nil {
 		t.Fatalf("single sqlite audit = %v, %v", store, err)
 	}
 	closeStore()
+}
+
+func TestSQLiteSyncAndAutomationClusterRefusalCreatesNoFile(t *testing.T) {
+	dir := t.TempDir()
+	syncPath := filepath.Join(dir, "sync.db")
+	syncCfg := storeConfig{Dialect: storeSQLite, DSN: syncPath, BusyTimeout: 2 * time.Second}
+	if _, _, _, err := openSyncStore(t.Context(), syncCfg, profileCluster, ""); !errors.Is(err, storage.ErrUnsupported) {
+		t.Fatalf("cluster sqlite sync error = %v, want ErrUnsupported", err)
+	}
+	if _, err := os.Stat(syncPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a cluster sync refusal created the database file: %v", err)
+	}
+
+	automationPath := filepath.Join(dir, "automation.db")
+	automationCfg := storeConfig{Dialect: storeSQLite, DSN: automationPath, BusyTimeout: 2 * time.Second}
+	if _, _, _, err := openAutomationStore(t.Context(), automationCfg, profileCluster, "", 5*time.Minute); !errors.Is(err, storage.ErrUnsupported) {
+		t.Fatalf("cluster sqlite automation error = %v, want ErrUnsupported", err)
+	}
+	if _, err := os.Stat(automationPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a cluster automation refusal created the database file: %v", err)
+	}
+}
+
+func TestValidateDevSelection(t *testing.T) {
+	memory := storeConfig{Dialect: storeMemory}
+	if err := validateDevSelection(memory, false); err == nil {
+		t.Fatal("memory without --dev should be refused")
+	}
+	if err := validateDevSelection(memory, true); err != nil {
+		t.Fatalf("memory with --dev: %v", err)
+	}
+	sqlite := storeConfig{Dialect: storeSQLite, DSN: "/tmp/board.db"}
+	if err := validateDevSelection(sqlite, true); err == nil {
+		t.Fatal("--dev with a durable DSN should be refused")
+	}
+	if err := validateDevSelection(sqlite, false); err != nil {
+		t.Fatalf("durable without --dev: %v", err)
+	}
 }
 
 func TestSchemaFlagsOnlyApplyToPostgres(t *testing.T) {

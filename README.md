@@ -35,29 +35,35 @@ grant HTTP routes remain a later phase.
 ## Running
 
 ```sh
-go run ./cmd/board serve --addr 127.0.0.1:8790
+go run ./cmd/board serve --dev --addr 127.0.0.1:8790
 go run ./cmd/board serve --addr 127.0.0.1:8790 \
   --dsn 'postgres://user:pass@localhost:5432/board?sslmode=disable'
 # SQLite: one process, durable, no server to run.
 go run ./cmd/board serve --addr 127.0.0.1:8790 \
   --store sqlite --profile single --dsn sqlite:/var/lib/keel/board.db
-go run ./cmd/board serve --addr 127.0.0.1:8790 --blobs .board/files
+go run ./cmd/board serve --dev --addr 127.0.0.1:8790 --blobs .board/files
 ```
 
-Without `--dsn` the log is in memory and lost on exit. With `--dsn` it lives in
-PostgreSQL or SQLite: a restart replays it, and an append is one transaction
-over the tenant's head, its events, and its idempotency row.
+`--dev` is the explicit in-memory store: its log is lost on exit, and it is
+refused without the flag. A `--dsn` selects PostgreSQL or SQLite, and a restart
+replays it: an append is one transaction over the tenant's head, its events, and
+its idempotency row. A DSN never falls back to memory.
 
 Several processes may share one PostgreSQL log. A board rechecks the store's
 head at most once a second, a write that loses a race catches up and decides
 again once, and an SSE cursor ahead of the log is refused rather than clamped.
+
+SQLite is one process. It creates its database and WAL/SHM sidecars with
+`0600` permissions, so the directory should be `0700`; see
+[`docs/SQLITE.md`](docs/SQLITE.md).
 
 ### Assembly profiles
 
 `--profile cluster` (the default) is the multi-process contract: it requires
 `Durable`, `CrossProcessLeases` and `Migrations` from every durable adapter.
 `--profile single` is explicit and requires `Durable` and `Migrations` but not
-cross-process leases.
+cross-process leases. The in-memory store is not a profile: it requires the
+explicit `--dev` flag and is refused together with a DSN.
 
 SQLite declares `CrossProcessLeases=false`, so `--store sqlite` under the
 default profile fails closed at startup with a typed `storage.ErrUnsupported`
@@ -110,9 +116,10 @@ go test -race ./...
 ```
 
 SQLite tests always run: the adapter needs no service and builds without cgo.
-They cover the dialect-neutral storage conformance, the adapter's migrations,
-WAL/busy handling, reconnect durability and concurrent writes, and the
-single-process assembly gate.
+They cover the dialect-neutral storage conformance, migrations, WAL/busy
+handling, private file modes, database identity, reconnect durability,
+concurrent writes, lease settlement guards and the single-process assembly
+gate.
 
 PostgreSQL tests run only when `KEEL_BOARD_TEST_DSN` (or `TEST_DSN`) names a
 local server; each test creates and drops its own schema. CI must set it:

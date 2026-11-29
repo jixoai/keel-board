@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/jixoai/keel-board/log"
 	"github.com/jixoai/keel-board/protocol"
+	sqlitelogstore "github.com/jixoai/keel-board/sqliteadapter/logstore"
 	"github.com/jixoai/keel-board/store"
 )
 
@@ -89,6 +91,52 @@ func TestRebuildLogReplaysEveryTenant(t *testing.T) {
 	one, err := rebuildLog(ctx, events, []string{"a"})
 	if err != nil || len(one) != 1 || one[0].Tenant != "a" {
 		t.Fatalf("one tenant: %+v, %v", one, err)
+	}
+}
+
+// TestRebuildSQLiteLog proves the offline rebuild works on a SQLite log. A
+// rebuild is logically read-only (it appends no event), but the adapter opens
+// the file read-write to apply migrations and WAL policy; the WAL/SHM sidecars
+// may therefore exist during or after the command. It never writes an event.
+func TestRebuildSQLiteLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rebuild.db")
+	events, err := sqlitelogstore.OpenLog(t.Context(), sqlitelogstore.LogOptions{Path: path})
+	if err != nil {
+		t.Fatalf("open sqlite log: %v", err)
+	}
+	t.Cleanup(events.Close)
+
+	ctx := context.Background()
+	board := log.New(log.Options{Store: events})
+	author := protocol.Author{Actor: "local:user:alice", Principal: "local:user:alice"}
+	if err := board.Update(ctx, "sqlite-tenant", log.UpdateOptions{}, func(tx *log.Tx) error {
+		id := tx.NextID(0)
+		tx.Emit(log.EventMessagePosted, &log.MessagePostedPayload{
+			ID: id, Channel: "work", Text: "sqlite", Thread: log.ThreadKey(id),
+			By: author, Labels: map[string]string{},
+		})
+		tx.RecordResult(id)
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	before, err := events.Load(ctx, "sqlite-tenant")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	reports, err := rebuildLog(ctx, events, []string{"sqlite-tenant"})
+	if err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	if len(reports) != 1 || !reports[0].Consistent {
+		t.Fatalf("reports = %+v", reports)
+	}
+	after, err := events.Load(ctx, "sqlite-tenant")
+	if err != nil {
+		t.Fatalf("load after: %v", err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("rebuild changed the log: %d -> %d", len(before), len(after))
 	}
 }
 

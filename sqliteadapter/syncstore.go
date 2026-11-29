@@ -34,9 +34,8 @@ type SyncOptions struct {
 // the adapter does not declare CrossProcessLeases; a second process must not
 // share the file.
 type SyncStore struct {
-	db    *db.DB
-	cfg   Config
-	locks *targetLockSet
+	db  *db.DB
+	cfg Config
 }
 
 // OpenSync opens path with opts, applies the schema, and returns a store.
@@ -45,7 +44,10 @@ func OpenSync(ctx context.Context, opts SyncOptions) (*SyncStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	handle, err := db.Open(ctx, db.Options{Path: opts.Path, BusyTimeout: opts.BusyTimeout})
+	handle, err := db.Open(ctx, db.Options{
+		Path: opts.Path, BusyTimeout: opts.BusyTimeout,
+		ApplicationID: schema.ApplicationID, MaxUserVersion: schema.UserVersion,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -53,7 +55,7 @@ func OpenSync(ctx context.Context, opts SyncOptions) (*SyncStore, error) {
 		_ = handle.Close()
 		return nil, err
 	}
-	return &SyncStore{db: handle, cfg: cfg, locks: newTargetLockSet()}, nil
+	return &SyncStore{db: handle, cfg: cfg}, nil
 }
 
 // Close closes the database handle.
@@ -348,7 +350,9 @@ func (p *SyncStore) LeaseInbox(ctx context.Context, tenant string, key boardsync
 	return out, nil
 }
 
-// AckInbox implements Store.
+// AckInbox implements Store. The row read validates the lease; every
+// settlement UPDATE repeats its token and expiry, so a lease that changed
+// after the read cannot be settled.
 func (p *SyncStore) AckInbox(ctx context.Context, tenant string, key boardsync.Key, id, lease string, jobErr error) (AckResult, error) {
 	if err := ExpectKey(key); err != nil {
 		return AckResult{}, err
@@ -378,12 +382,17 @@ func (p *SyncStore) AckInbox(ctx context.Context, tenant string, key boardsync.K
 			return ErrLeaseLost
 		}
 		if jobErr == nil {
-			if _, err := tx.ExecContext(ctx, `
+			updated, err := tx.ExecContext(ctx, `
 				UPDATE board_sync_inbox
 				SET state = 'done', lease_owner = '', lease_token = '', lease_until = NULL,
 					updated_at = ?, completed_at = ?
-				WHERE tenant_id = ? AND sync_key = ? AND seq = ?`,
-				at, at, tenant, string(key), seq); err != nil {
+				WHERE tenant_id = ? AND sync_key = ? AND seq = ?
+					AND state = 'leased' AND lease_token = ? AND lease_until > ?`,
+				at, at, tenant, string(key), seq, lease, at)
+			if err != nil {
+				return err
+			}
+			if err := expectLeaseUpdate(updated); err != nil {
 				return err
 			}
 			result = AckResult{State: StateDone, Attempts: attempts, Acked: true}
@@ -392,26 +401,36 @@ func (p *SyncStore) AckInbox(ctx context.Context, tenant string, key boardsync.K
 		attempts++
 		code := ErrorCode(jobErr)
 		if boardsync.IsPermanent(jobErr) || attempts >= p.cfg.InboundRetry.MaxAttempts {
-			if _, err := tx.ExecContext(ctx, `
+			updated, err := tx.ExecContext(ctx, `
 				UPDATE board_sync_inbox
 				SET state = 'dead', attempts = ?, last_error = ?,
 					lease_owner = '', lease_token = '', lease_until = NULL,
 					updated_at = ?, completed_at = ?
-				WHERE tenant_id = ? AND sync_key = ? AND seq = ?`,
-				attempts, code, at, at, tenant, string(key), seq); err != nil {
+				WHERE tenant_id = ? AND sync_key = ? AND seq = ?
+					AND state = 'leased' AND lease_token = ? AND lease_until > ?`,
+				attempts, code, at, at, tenant, string(key), seq, lease, at)
+			if err != nil {
+				return err
+			}
+			if err := expectLeaseUpdate(updated); err != nil {
 				return err
 			}
 			result = AckResult{State: StateDead, Attempts: attempts, Dead: true}
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `
+		updated, err := tx.ExecContext(ctx, `
 			UPDATE board_sync_inbox
 			SET state = 'pending', attempts = ?, last_error = ?,
 				available_at = ?, lease_owner = '', lease_token = '', lease_until = NULL,
 				updated_at = ?, completed_at = NULL
-			WHERE tenant_id = ? AND sync_key = ? AND seq = ?`,
+			WHERE tenant_id = ? AND sync_key = ? AND seq = ?
+				AND state = 'leased' AND lease_token = ? AND lease_until > ?`,
 			attempts, code, at+p.cfg.InboundRetry.Delay(attempts).Microseconds(),
-			at, tenant, string(key), seq); err != nil {
+			at, tenant, string(key), seq, lease, at)
+		if err != nil {
+			return err
+		}
+		if err := expectLeaseUpdate(updated); err != nil {
 			return err
 		}
 		result = AckResult{State: StatePending, Attempts: attempts, Retried: true}
@@ -718,7 +737,9 @@ func (p *SyncStore) LeaseOutbox(ctx context.Context, tenant string, keys []board
 	return out, nil
 }
 
-// AckOutbox implements Store.
+// AckOutbox implements Store. Every settlement UPDATE repeats the lease
+// token and expiry, so a lease that changed after the row read cannot be
+// settled; a zero-row update is ErrLeaseLost.
 func (p *SyncStore) AckOutbox(ctx context.Context, tenant, deliveryID, lease string, jobErr error, copy *Copy) (AckResult, error) {
 	if err := ValidTenant(tenant); err != nil {
 		return AckResult{}, err
@@ -766,11 +787,17 @@ func (p *SyncStore) AckOutbox(ctx context.Context, tenant, deliveryID, lease str
 			return ErrLeaseLost
 		}
 		if jobErr == nil {
-			if _, err := tx.ExecContext(ctx, `
+			updated, err := tx.ExecContext(ctx, `
 				UPDATE board_sync_outbox
 				SET state = 'done', lease_owner = '', lease_token = '', lease_until = NULL,
 					updated_at = ?, completed_at = ?
-				WHERE tenant_id = ? AND id = ?`, at, at, tenant, rowID); err != nil {
+				WHERE tenant_id = ? AND id = ?
+					AND state = 'leased' AND lease_token = ? AND lease_until > ?`,
+				at, at, tenant, rowID, lease, at)
+			if err != nil {
+				return err
+			}
+			if err := expectLeaseUpdate(updated); err != nil {
 				return err
 			}
 			if copy != nil {
@@ -822,26 +849,36 @@ func (p *SyncStore) AckOutbox(ctx context.Context, tenant, deliveryID, lease str
 		attempts++
 		code := ErrorCode(jobErr)
 		if boardsync.IsPermanent(jobErr) || attempts >= p.cfg.OutboundRetry.MaxAttempts {
-			if _, err := tx.ExecContext(ctx, `
+			updated, err := tx.ExecContext(ctx, `
 				UPDATE board_sync_outbox
 				SET state = 'dead', attempts = ?, last_error = ?,
 					lease_owner = '', lease_token = '', lease_until = NULL,
 					updated_at = ?, completed_at = ?, cleared_at = NULL
-				WHERE tenant_id = ? AND id = ?`,
-				attempts, code, at, at, tenant, rowID); err != nil {
+				WHERE tenant_id = ? AND id = ?
+					AND state = 'leased' AND lease_token = ? AND lease_until > ?`,
+				attempts, code, at, at, tenant, rowID, lease, at)
+			if err != nil {
+				return err
+			}
+			if err := expectLeaseUpdate(updated); err != nil {
 				return err
 			}
 			result = AckResult{State: StateDead, Attempts: attempts, Dead: true}
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `
+		updated, err := tx.ExecContext(ctx, `
 			UPDATE board_sync_outbox
 			SET state = 'pending', attempts = ?, last_error = ?,
 				available_at = ?, lease_owner = '', lease_token = '', lease_until = NULL,
 				updated_at = ?, completed_at = NULL
-			WHERE tenant_id = ? AND id = ?`,
+			WHERE tenant_id = ? AND id = ?
+				AND state = 'leased' AND lease_token = ? AND lease_until > ?`,
 			attempts, code, at+p.cfg.OutboundRetry.Delay(attempts).Microseconds(),
-			at, tenant, rowID); err != nil {
+			at, tenant, rowID, lease, at)
+		if err != nil {
+			return err
+		}
+		if err := expectLeaseUpdate(updated); err != nil {
 			return err
 		}
 		result = AckResult{State: StatePending, Attempts: attempts, Retried: true}
@@ -1586,7 +1623,13 @@ func (p *SyncStore) UpsertThread(ctx context.Context, thread Thread) (Thread, er
 			thread.Tenant, thread.ID, int64(thread.BoardThread), string(thread.Key),
 			string(thread.Platform), thread.Channel, thread.Thread, thread.Subthread,
 			string(thread.Kind), int64(thread.Since), at, at))
-		if db.IsUnique(err) {
+		// Only the partial index that enforces one board thread per external
+		// thread is ErrThreadAttached. SQLite reports its column signature, so
+		// a primary-key or another unique constraint must not be mislabeled.
+		if db.IsUniqueConstraint(err, "board_sync_threads_unique_thread",
+			"board_sync_threads.tenant_id", "board_sync_threads.sync_key",
+			"board_sync_threads.platform", "board_sync_threads.channel",
+			"board_sync_threads.thread", "board_sync_threads.subthread") {
 			return fmt.Errorf("%w: %s", ErrThreadAttached, thread.Key)
 		}
 		return err
@@ -1597,29 +1640,32 @@ func (p *SyncStore) UpsertThread(ctx context.Context, thread Thread) (Thread, er
 	return stored, nil
 }
 
-// targetLockSet serializes one process's target locks. SQLite is assembled for
-// a single process (CrossProcessLeases is false), so LockTarget's contract is
-// kept with an in-process lock, exactly like the memory store. Sharing the file
-// between processes is not a supported assembly and does not promise this
-// serialization.
-type targetLockSet struct {
+// processTargetLocks serializes target mapping work inside this process,
+// keyed by the database's absolute path and then by target. It is package-level
+// so two SyncStore values opened on the same file share the lock; one store's
+// object identity is not the process boundary. SQLite declares no
+// cross-process lease, so this in-process registry is the whole guarantee.
+var processTargetLocks = struct {
 	mu    sync.Mutex
-	locks map[string]chan struct{}
-}
+	locks map[string]map[string]chan struct{}
+}{locks: make(map[string]map[string]chan struct{})}
 
-func newTargetLockSet() *targetLockSet {
-	return &targetLockSet{locks: make(map[string]chan struct{})}
-}
-
-func (s *targetLockSet) acquire(ctx context.Context, id string) (func(), error) {
-	s.mu.Lock()
-	lock := s.locks[id]
+// acquireTargetLock returns the process-wide lock for one target on one
+// database file. The lock is a one-slot channel; release is idempotent.
+func acquireTargetLock(ctx context.Context, databasePath, id string) (func(), error) {
+	processTargetLocks.mu.Lock()
+	byTarget := processTargetLocks.locks[databasePath]
+	if byTarget == nil {
+		byTarget = make(map[string]chan struct{})
+		processTargetLocks.locks[databasePath] = byTarget
+	}
+	lock := byTarget[id]
 	if lock == nil {
 		lock = make(chan struct{}, 1)
 		lock <- struct{}{}
-		s.locks[id] = lock
+		byTarget[id] = lock
 	}
-	s.mu.Unlock()
+	processTargetLocks.mu.Unlock()
 	select {
 	case <-lock:
 		var once sync.Once
@@ -1646,7 +1692,7 @@ func (p *SyncStore) LockTarget(ctx context.Context, tenant string, key boardsync
 	if err := target.Validate(); err != nil {
 		return nil, err
 	}
-	return p.locks.acquire(ctx, TargetLockID(tenant, key, target))
+	return acquireTargetLock(ctx, p.db.Path(), TargetLockID(tenant, key, target))
 }
 
 // Threads implements Store.
@@ -1859,6 +1905,20 @@ func boolInt(value bool) int {
 		return 1
 	}
 	return 0
+}
+
+// expectLeaseUpdate is the settlement guard: an UPDATE scoped by the lease
+// token and expiry must change exactly one row. A zero-row update means the
+// lease was taken or expired between the row read and the write.
+func expectLeaseUpdate(result sql.Result) error {
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
 var (

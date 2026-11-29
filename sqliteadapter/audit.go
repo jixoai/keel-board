@@ -32,7 +32,10 @@ type AuditStore struct {
 // (0004_audit.sql). An audit-only file therefore contains board_audit and its
 // ledger, not the board's or sync's tables.
 func OpenAudit(ctx context.Context, opts AuditOptions) (*AuditStore, error) {
-	handle, err := db.Open(ctx, db.Options{Path: opts.Path, BusyTimeout: opts.BusyTimeout})
+	handle, err := db.Open(ctx, db.Options{
+		Path: opts.Path, BusyTimeout: opts.BusyTimeout,
+		ApplicationID: schema.ApplicationID, MaxUserVersion: schema.UserVersion,
+	})
 	if err != nil {
 		return nil, err
 	}

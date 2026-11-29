@@ -33,6 +33,15 @@ const auditMigration = "0004_audit.sql"
 // run; the version is the file name, so a renamed file is a new migration.
 const ledgerTable = "board_schema_migrations"
 
+// ApplicationID is the value written to SQLite's PRAGMA application_id. It
+// identifies this adapter's files; a different value is refused on open.
+const ApplicationID int64 = 0x6b65656c // "keel"
+
+// UserVersion is the schema generation written to PRAGMA user_version and the
+// highest generation this binary accepts. Bump it when a migration changes the
+// schema; a newer file is refused rather than opened by an older binary.
+const UserVersion int64 = 4
+
 // ApplyAll applies every embedded migration in name order. It is the schema
 // entry point every adapter except an audit-only store uses.
 func ApplyAll(ctx context.Context, db *sql.DB) error {
@@ -113,6 +122,12 @@ func apply(ctx context.Context, db *sql.DB, names []string) error {
 			name, db2micros(time.Now())); err != nil {
 			return fmt.Errorf("schema: recording migration %s: %w", name, err)
 		}
+	}
+	// Record the schema generation. A file whose generation is higher than
+	// UserVersion is refused at open, so an older binary cannot guess at a
+	// newer schema.
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", UserVersion)); err != nil {
+		return fmt.Errorf("schema: recording user_version: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("schema: committing migrations: %w", err)

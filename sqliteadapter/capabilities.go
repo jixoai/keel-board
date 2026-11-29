@@ -26,3 +26,8 @@ func automationCapabilities() storage.Capabilities { return sqliteCapabilities }
 
 // Capabilities implements storage.Reporter.
 func (p *SyncStore) Capabilities() storage.Capabilities { return sqliteCapabilities }
+
+// DeclaredCapabilities states the SQLite guarantees without opening or
+// migrating a file. The assembly gate uses it to refuse a cluster profile
+// before any file is created.
+func DeclaredCapabilities() storage.Capabilities { return sqliteCapabilities }
