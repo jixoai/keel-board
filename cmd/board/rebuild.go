@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/jixoai/keel-board/log"
 	"github.com/jixoai/keel-board/store"
@@ -23,7 +24,9 @@ import (
 // offline equivalent: it proves every tenant replays and hashes the same.
 func rebuild(args []string) error {
 	flags := flag.NewFlagSet("board rebuild", flag.ExitOnError)
-	dsn := flags.String("dsn", "", "PostgreSQL DSN of the board's log (required)")
+	storeKind := flags.String("store", "auto", "backend: auto (from --dsn scheme), postgres or sqlite")
+	dsn := flags.String("dsn", "", "DSN of the board's log: postgres://... or sqlite:/path/board.db (required)")
+	sqliteBusy := flags.Duration("sqlite-busy-timeout", 5*time.Second, "how long a SQLite connection waits for another writer before failing")
 	var tenants stringList
 	flags.Var(&tenants, "tenant", "a tenant to rebuild (repeatable; default: every tenant in the log)")
 	if err := flags.Parse(args); err != nil {
@@ -32,10 +35,20 @@ func rebuild(args []string) error {
 	if strings.TrimSpace(*dsn) == "" {
 		return errors.New("board rebuild needs --dsn; a running server rebuilds through POST /v1/board/admin/projection/rebuild")
 	}
+	cfg, err := resolveStoreConfig(*storeKind, *dsn, *sqliteBusy)
+	if err != nil {
+		return err
+	}
+	if cfg.Dialect == storeMemory {
+		return errors.New("board rebuild needs a durable log")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	events, closeStore, _, err := openStore(ctx, *dsn)
+	// A rebuild is an offline single-process reader: it takes no leases, so it
+	// requires durability and migrations, not cross-process leases. That also
+	// makes it usable on a SQLite log.
+	events, closeStore, _, err := openStore(ctx, cfg, profileSingle)
 	if err != nil {
 		return err
 	}

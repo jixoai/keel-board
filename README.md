@@ -23,10 +23,14 @@ grant HTTP routes remain a later phase.
   `v0.1.3`: the domain/server/sync packages depend on interfaces only, and the
   `pgadapter` packages own pgx, SQL, transactions, migrations, advisory locks
   and the lease dialect; `v0.1.4` adds the assembly-time capability gate and a
-  discovered-package boundary proof. Phase 1 (the keel import and UI) is tracked in keel's
+  discovered-package boundary proof. A pure-Go SQLite adapter
+  (`sqliteadapter`, `modernc.org/sqlite`) serves lightweight single-process
+  deployments; it deliberately declares no cross-process leases and is gated by
+  an explicit `--profile single`. Phase 1 (the keel import and UI) is tracked in keel's
   `keel-board-v1` change and its `feat-keel-board-sync-v2` follow-up.
 - Sync design: [`docs/SYNC.md`](docs/SYNC.md)
 - Storage boundary: [`docs/STORAGE.md`](docs/STORAGE.md)
+- SQLite runbook and trade-offs: [`docs/SQLITE.md`](docs/SQLITE.md)
 
 ## Running
 
@@ -34,16 +38,39 @@ grant HTTP routes remain a later phase.
 go run ./cmd/board serve --addr 127.0.0.1:8790
 go run ./cmd/board serve --addr 127.0.0.1:8790 \
   --dsn 'postgres://user:pass@localhost:5432/board?sslmode=disable'
+# SQLite: one process, durable, no server to run.
+go run ./cmd/board serve --addr 127.0.0.1:8790 \
+  --store sqlite --profile single --dsn sqlite:/var/lib/keel/board.db
 go run ./cmd/board serve --addr 127.0.0.1:8790 --blobs .board/files
 ```
 
 Without `--dsn` the log is in memory and lost on exit. With `--dsn` it lives in
-PostgreSQL: a restart replays it, and an append is one transaction over the
-tenant's head, its events, and its idempotency row.
+PostgreSQL or SQLite: a restart replays it, and an append is one transaction
+over the tenant's head, its events, and its idempotency row.
 
 Several processes may share one PostgreSQL log. A board rechecks the store's
 head at most once a second, a write that loses a race catches up and decides
 again once, and an SSE cursor ahead of the log is refused rather than clamped.
+
+### Assembly profiles
+
+`--profile cluster` (the default) is the multi-process contract: it requires
+`Durable`, `CrossProcessLeases` and `Migrations` from every durable adapter.
+`--profile single` is explicit and requires `Durable` and `Migrations` but not
+cross-process leases.
+
+SQLite declares `CrossProcessLeases=false`, so `--store sqlite` under the
+default profile fails closed at startup with a typed `storage.ErrUnsupported`
+instead of pretending to be shareable:
+
+```
+board: sqlite does not satisfy the cluster assembly (use --profile single for one process):
+storage: capability is not supported: cross_process_leases
+```
+
+SQLite is therefore a single-process backend. Its trade-offs — one writer, no
+RLS, in-process target locks, backup/WAL handling — are in
+[`docs/SQLITE.md`](docs/SQLITE.md).
 
 ## Projection checks and rebuilds
 
@@ -82,11 +109,19 @@ go test ./...
 go test -race ./...
 ```
 
+SQLite tests always run: the adapter needs no service and builds without cgo.
+They cover the dialect-neutral storage conformance, the adapter's migrations,
+WAL/busy handling, reconnect durability and concurrent writes, and the
+single-process assembly gate.
+
 PostgreSQL tests run only when `KEEL_BOARD_TEST_DSN` (or `TEST_DSN`) names a
 local server; each test creates and drops its own schema. CI must set it:
 with `CI` set and no DSN the PostgreSQL tests fail instead of skipping. The
-sync and automation tables enable and force row-level security; the stores set
-`keel.tenant_id` transaction-locally, and an unset setting matches no rows.
+SQLite-only CI job sets `KEEL_BOARD_SKIP_POSTGRES=1` to opt out explicitly; the
+same variable is the documented way to run the SQLite matrix on a machine with
+no PostgreSQL. The sync and automation tables enable and force row-level
+security; the stores set `keel.tenant_id` transaction-locally, and an unset
+setting matches no rows.
 
 ## Layout
 
@@ -96,13 +131,15 @@ sync and automation tables enable and force row-level security; the stores set
 | `protocol/` | Wire types, validation, error codes and HTTP status mapping |
 | `log/` | Append-only board log, conditional appends, idempotency, folds and projections |
 | `blob/` | Attachment byte stores: memory, FS, and the optional signing seam |
-| `store/` | `EventStore` seam, in-memory and PostgreSQL stores, migrations |
+| `store/` | `EventStore` seam and the in-memory log; adapters own their dialects |
 | `access/` | Per-channel permissions, grants, patterns and the authorizer |
 | `server/` | HTTP API, SSE feed, authorizer and tenant seams |
 | `sync/` | Provider registry (tenant-qualified), normalized events, runners and adapters |
 | `syncstore/` | Durable sync inbox/outbox, copies and threads, webhook handler, workers |
 | `automation/` | Durable watchers/schedules, action registry, workers, management-store seam |
-| `cmd/board/` | Standalone dev server (`board serve`, memory or `--dsn`, `--blobs`, automation workers) |
+| `pgadapter/` | PostgreSQL log/sync/audit/automation, SQL, transactions, advisory locks, schema |
+| `sqliteadapter/` | Pure-Go SQLite log/sync/audit/automation, schema, WAL/busy policy |
+| `cmd/board/` | Standalone dev server (`board serve`, `--store`/`--profile`/`--dsn`, `--blobs`, workers) |
 
 The translation is faithful in semantics, not a line-by-line copy. Every
 difference from upstream is recorded in `docs/PORTING.md`.

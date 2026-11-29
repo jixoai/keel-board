@@ -14,6 +14,7 @@ import (
 
 	"github.com/jixoai/keel-board/pgadapter"
 	"github.com/jixoai/keel-board/server"
+	"github.com/jixoai/keel-board/sqliteadapter"
 	boardsync "github.com/jixoai/keel-board/sync"
 	"github.com/jixoai/keel-board/sync/chatsdk"
 	"github.com/jixoai/keel-board/sync/github"
@@ -331,10 +332,10 @@ func splitList(value string) []string {
 	return out
 }
 
-// buildSyncOptions parses the flags, builds the adapters and entries, and
-// upserts the tenant's connection records. The registry and store are the
-// process's; the caller starts the workers.
-func buildSyncOptions(ctx context.Context, flags *syncFlags, boardTenant string) (*serverSyncRuntime, error) {
+// buildSyncOptions parses the flags, opens the sync store, builds the adapters
+// and entries, and upserts the tenant's connection records. The registry and
+// store are the process's; the caller starts the workers.
+func buildSyncOptions(ctx context.Context, flags *syncFlags, boardTenant string, boardCfg storeConfig, profile assemblyProfile, busy time.Duration) (*serverSyncRuntime, error) {
 	if !flags.enabled() {
 		return nil, nil
 	}
@@ -346,26 +347,52 @@ func buildSyncOptions(ctx context.Context, flags *syncFlags, boardTenant string)
 	if dsn == "" {
 		dsn = strings.TrimSpace(os.Getenv("KEEL_SYNC_DSN"))
 	}
+	cfg := boardCfg
+	if dsn != "" {
+		cfg, err = resolveStoreConfig("", dsn, busy)
+		if err != nil {
+			return nil, err
+		}
+	}
+	schema := strings.TrimSpace(flags.schema)
+	if schema != "" && cfg.Dialect != storePostgres {
+		return nil, fmt.Errorf("--sync-schema applies only to PostgreSQL, not %s", cfg.Dialect)
+	}
 	var store syncstore.Store
 	var closeStore func()
-	if dsn == "" {
+	switch cfg.Dialect {
+	case storeMemory:
 		memory, err := syncstore.NewMemory(syncstore.Config{})
 		if err != nil {
 			return nil, err
 		}
 		store, closeStore = memory, func() {}
-	} else {
+	case storePostgres:
 		postgres, err := pgadapter.OpenSync(ctx, pgadapter.SyncOptions{
-			DSN: dsn, SearchPath: strings.TrimSpace(flags.schema),
+			DSN: cfg.DSN, SearchPath: schema,
 		})
 		if err != nil {
 			return nil, err
 		}
-		if err := requireAdapterCapabilities(postgres); err != nil {
+		if err := requireAdapterCapabilities(postgres, profile); err != nil {
 			postgres.Close()
-			return nil, err
+			return nil, profileError("postgres sync", profile, err)
 		}
 		store, closeStore = postgres, postgres.Close
+	case storeSQLite:
+		sqliteStore, err := sqliteadapter.OpenSync(ctx, sqliteadapter.SyncOptions{
+			Path: cfg.DSN, BusyTimeout: cfg.BusyTimeout,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := requireAdapterCapabilities(sqliteStore, profile); err != nil {
+			sqliteStore.Close()
+			return nil, profileError("sqlite sync", profile, err)
+		}
+		store, closeStore = sqliteStore, sqliteStore.Close
+	default:
+		return nil, fmt.Errorf("board: unexpected sync dialect %q", cfg.Dialect)
 	}
 	tenant := strings.TrimSpace(flags.tenant)
 	if tenant == "" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	boardsync "github.com/jixoai/keel-board/sync"
 )
@@ -142,7 +143,7 @@ func TestBuildSyncOptionsChatSDK(t *testing.T) {
 		tenant:  "t1",
 		keys:    []string{"telegram=chatsdk"},
 		mirrors: []string{"telegram=-100:support"},
-	}, "t1")
+	}, "t1", storeConfig{Dialect: storeMemory}, profileSingle, 5*time.Second)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}

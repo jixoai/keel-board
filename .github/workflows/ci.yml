@@ -58,6 +58,38 @@ jobs:
         if: always()
         run: go clean -cache || true
 
+  sqlite:
+    # SQLite needs no service and no cgo. This job proves the adapter and the
+    # single-process assembly everywhere; PostgreSQL tests are explicitly
+    # opted out (KEEL_BOARD_SKIP_POSTGRES), never silently skipped elsewhere.
+    concurrency:
+      group: ci-sqlite-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+      KEEL_BOARD_SKIP_POSTGRES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: vet
+        run: go vet ./...
+      - name: test
+        run: go test -count=1 ./...
+      - name: race (SQLite paths)
+        run: >-
+          go test -race -count=1
+          ./sqliteadapter/... ./conformance/... ./store ./log ./syncstore
+          ./automation ./audit ./cmd/board
+      - name: cleanup go cache
+        if: always()
+        run: go clean -cache || true
+
   stress:
     # The release gate: ten repetitions of the packages that carry leases,
     # bounds, and replay/hash state. Scheduled weekly and runnable by hand

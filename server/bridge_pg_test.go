@@ -29,6 +29,9 @@ func bridgePGDSN(t *testing.T) string {
 			return dsn
 		}
 	}
+	if strings.TrimSpace(os.Getenv("KEEL_BOARD_SKIP_POSTGRES")) != "" {
+		t.Skip("PostgreSQL tests skipped by KEEL_BOARD_SKIP_POSTGRES; this run is SQLite-only")
+	}
 	if strings.TrimSpace(os.Getenv("CI")) != "" {
 		t.Fatal("CI requires KEEL_BOARD_TEST_DSN (or TEST_DSN)")
 	}
