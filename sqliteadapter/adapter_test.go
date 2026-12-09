@@ -61,6 +61,47 @@ func TestConnectionPolicy(t *testing.T) {
 	}
 }
 
+// TestPathWithSpacesAndUnicode proves the driver DSN encodes the file path:
+// liustack reads PRAGMAs only from a file: URI, so a path that needs URI
+// escaping must still open and reopen the same database.
+func TestPathWithSpacesAndUnicode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dir with space")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	path := filepath.Join(dir, "board ü.db")
+	ctx := t.Context()
+	handle, err := db.Open(ctx, db.Options{Path: path})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := handle.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TABLE probe (x INTEGER) STRICT`)
+		return err
+	}); err != nil {
+		handle.Close()
+		t.Fatalf("create probe: %v", err)
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	reopened, err := db.Open(ctx, db.Options{Path: path})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	var tables int
+	if err := reopened.SQL().QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'probe'`).
+		Scan(&tables); err != nil {
+		t.Fatalf("read schema: %v", err)
+	}
+	if tables != 1 {
+		t.Fatalf("probe tables = %d, want 1", tables)
+	}
+}
+
 // TestMigrationsAreIdempotentAndConcurrent opens the same file repeatedly,
 // including concurrently, and proves the ledger records each migration once.
 func TestMigrationsAreIdempotentAndConcurrent(t *testing.T) {
@@ -332,6 +373,82 @@ func TestConcurrentAppendsAcrossHandles(t *testing.T) {
 	for index, record := range records {
 		if record.Seq != uint64(index+1) {
 			t.Fatalf("record %d has seq %d, want %d", index, record.Seq, index+1)
+		}
+	}
+}
+
+// TestWALCheckpointAcrossTenants writes two tenants through two handles on one
+// file, then checkpoints the WAL through a third connection while both stay
+// open. The checkpoint must fold every frame, and both tenants must still read
+// their own log after it.
+func TestWALCheckpointAcrossTenants(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "checkpoint.db")
+	ctx := t.Context()
+	first, err := sqlitelogstore.OpenLog(ctx, sqlitelogstore.LogOptions{Path: path})
+	if err != nil {
+		t.Fatalf("open first: %v", err)
+	}
+	t.Cleanup(first.Close)
+	second, err := sqlitelogstore.OpenLog(ctx, sqlitelogstore.LogOptions{Path: path})
+	if err != nil {
+		t.Fatalf("open second: %v", err)
+	}
+	t.Cleanup(second.Close)
+
+	for _, write := range []struct {
+		store  *sqlitelogstore.LogStore
+		tenant string
+		seq    uint64
+	}{
+		{first, "tenant-a", 1},
+		{second, "tenant-b", 1},
+	} {
+		if _, err := write.store.Append(ctx, write.tenant, []store.Record{{
+			Seq: write.seq, Type: "probe",
+			Payload: []byte(fmt.Sprintf(`{"tenant":%q}`, write.tenant)),
+		}}, write.seq-1); err != nil {
+			t.Fatalf("append %s: %v", write.tenant, err)
+		}
+	}
+
+	handle, err := db.Open(ctx, db.Options{Path: path})
+	if err != nil {
+		t.Fatalf("open checkpoint handle: %v", err)
+	}
+	defer handle.Close()
+	// PASSIVE reports the frame counts before it copies them; TRUNCATE also
+	// truncates the file and then reports zeros by SQLite's own convention.
+	var busy, logFrames, checkpointed int
+	if err := handle.SQL().QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").
+		Scan(&busy, &logFrames, &checkpointed); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if busy != 0 {
+		t.Fatalf("checkpoint busy = %d, want 0", busy)
+	}
+	if logFrames == 0 || checkpointed != logFrames {
+		t.Fatalf("checkpoint log=%d checkpointed=%d, want every frame folded", logFrames, checkpointed)
+	}
+	if _, err := handle.SQL().ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatalf("truncate checkpoint: %v", err)
+	}
+	if info, err := os.Stat(path + "-wal"); err == nil && info.Size() != 0 {
+		t.Fatalf("WAL size after TRUNCATE checkpoint = %d, want 0", info.Size())
+	}
+
+	for _, read := range []struct {
+		store  *sqlitelogstore.LogStore
+		tenant string
+	}{
+		{first, "tenant-a"},
+		{second, "tenant-b"},
+	} {
+		records, err := read.store.Load(ctx, read.tenant)
+		if err != nil {
+			t.Fatalf("load %s: %v", read.tenant, err)
+		}
+		if len(records) != 1 || records[0].Seq != 1 {
+			t.Fatalf("%s records = %+v, want one seq-1 record", read.tenant, records)
 		}
 	}
 }

@@ -24,8 +24,7 @@ import (
 	"strings"
 	"time"
 
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
+	"github.com/liustack/sqlite"
 
 	"github.com/jixoai/keel-board/storage"
 )
@@ -109,10 +108,11 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	sqlDB, err := sql.Open("sqlite", dsn)
+	connector, err := sqlite.NewConnector(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sqlitedb: opening %s: %w", absolute, err)
 	}
+	sqlDB := sql.OpenDB(connector)
 	sqlDB.SetMaxOpenConns(maxOpenConns)
 	sqlDB.SetMaxIdleConns(maxOpenConns)
 	sqlDB.SetConnMaxLifetime(0)
@@ -178,16 +178,27 @@ func (d *DB) secureFiles() {
 	}
 }
 
-// dataSource builds the driver DSN. Shorthand keys are the driver's documented
-// form; the order is independent because the driver applies them itself.
+// dataSource builds the driver DSN. The liustack driver reads PRAGMAs only as
+// _pragma=name(value) parameters, and only from a file: URI; every connection
+// therefore applies the same policy. _wal_limit=0 leaves WAL growth to SQLite's
+// automatic checkpoint rather than the driver's separate size-triggered
+// restart.
 func dataSource(path string, busy time.Duration) (string, error) {
 	values := url.Values{}
-	values.Set("_busy_timeout", strconv.FormatInt(busy.Milliseconds(), 10))
-	values.Set("_journal_mode", "WAL")
-	values.Set("_synchronous", "FULL")
-	values.Set("_foreign_keys", "1")
+	values.Add("_pragma", "busy_timeout("+strconv.FormatInt(busy.Milliseconds(), 10)+")")
+	values.Add("_pragma", "journal_mode(WAL)")
+	values.Add("_pragma", "synchronous(FULL)")
+	values.Add("_pragma", "foreign_keys(1)")
 	values.Set("_txlock", "immediate")
-	return path + "?" + values.Encode(), nil
+	values.Set("_wal_limit", "0")
+	// SQLite reads URI parameters only from a file: URI. The leading slash
+	// also makes a Windows drive path (C:/...) a valid absolute URI path.
+	slash := filepath.ToSlash(path)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	uri := url.URL{Scheme: "file", Path: slash, RawQuery: values.Encode()}
+	return uri.String(), nil
 }
 
 // verify reads the applied PRAGMAs back. A driver or filesystem that quietly
@@ -351,9 +362,9 @@ func IsUnique(err error) bool {
 	if !errors.As(err, &sqliteErr) {
 		return false
 	}
-	code := sqliteErr.Code()
-	return code == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY ||
-		code == sqlite3.SQLITE_CONSTRAINT_UNIQUE
+	code := sqliteErr.ExtendedCode()
+	return code == sqlite.CONSTRAINT_PRIMARYKEY ||
+		code == sqlite.CONSTRAINT_UNIQUE
 }
 
 // IsUniqueConstraint reports whether err is a uniqueness failure attributed to
@@ -389,6 +400,5 @@ func IsBusy(err error) bool {
 		return false
 	}
 	code := sqliteErr.Code()
-	primary := code & 0xff
-	return primary == sqlite3.SQLITE_BUSY || primary == sqlite3.SQLITE_LOCKED
+	return code == sqlite.BUSY || code == sqlite.LOCKED
 }

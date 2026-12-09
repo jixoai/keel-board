@@ -2,8 +2,9 @@
 
 The board's domain, server and sync packages name what they need; a dialect
 adapter owns how that need is met. Nothing above an adapter imports `pgx`,
-`modernc.org/sqlite` or `database/sql`, and the discovered-package boundary
-tests fail if one starts to.
+`github.com/liustack/sqlite` or `database/sql`, and the discovered-package
+boundary tests fail if one starts to. The old `modernc.org/sqlite` driver is
+not linked at all after the issue #1 cutover.
 
 ## Packages
 
@@ -80,15 +81,17 @@ KEEL_BOARD_TEST_DSN='postgres://user@127.0.0.1:5432/postgres?sslmode=disable' \
 
 ```sh
 go list -deps ./store ./syncstore ./audit ./automation ./server ./sync/... ./log \
-  | grep -E 'jackc/pgx|modernc.org/sqlite'
+  | grep -E 'jackc/pgx|liustack/sqlite|modernc.org/sqlite'
 ```
 
 The command prints nothing. `TestStorageBoundary` in
 `pgadapter/boundary_test.go` discovers every module package, skips only
 `pgadapter`, `cmd` and `scripts`, and asserts `pgadapter` still owns pgx.
 `TestSQLiteBoundary` in `sqliteadapter/boundary_test.go` does the same for
-`modernc.org/sqlite`, skipping `sqliteadapter`, `cmd` and `scripts`, and asserts
-`sqliteadapter/db` still owns the driver.
+`github.com/liustack/sqlite`, skipping `sqliteadapter`, `cmd` and `scripts`, and
+asserts `sqliteadapter/db` owns the driver while `modernc.org/sqlite` stays
+absent. `TestSQLiteSQLAvoidsDollarPlaceholders` rejects a `$N` placeholder in
+the adapter's Go or SQL files.
 
 ## Assembly gate
 
