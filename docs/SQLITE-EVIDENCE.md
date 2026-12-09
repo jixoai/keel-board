@@ -1,5 +1,11 @@
 # SQLite storage adapter — evidence
 
+> Driver note (issue #1): this evidence was captured before the driver
+> cutover, on `modernc.org/sqlite v1.63.0`. The current adapter uses
+> `github.com/liustack/sqlite v0.6.1`; the guarantees recorded here were
+> re-run on the new driver in the cutover PR. The historical commands and
+> logs below are left as captured.
+
 Branch: `feat/sqlite-storage` (worktree `/tmp/keel-board-sqlite`, based on
 `3d6115b`). This evidence covers the follow-up review commit on top of the
 first SQLite adapter commit.

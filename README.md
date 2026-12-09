@@ -23,10 +23,10 @@ grant HTTP routes remain a later phase.
   `v0.1.3`: the domain/server/sync packages depend on interfaces only, and the
   `pgadapter` packages own pgx, SQL, transactions, migrations, advisory locks
   and the lease dialect; `v0.1.4` adds the assembly-time capability gate and a
-  discovered-package boundary proof. A pure-Go SQLite adapter
-  (`sqliteadapter`, `modernc.org/sqlite`) serves lightweight single-process
-  deployments; it deliberately declares no cross-process leases and is gated by
-  an explicit `--profile single`. Phase 1 (the keel import and UI) is tracked in keel's
+  discovered-package boundary proof. A cgo-free SQLite adapter
+  (`sqliteadapter`, `github.com/liustack/sqlite`) serves lightweight
+  single-process deployments; it deliberately declares no cross-process leases
+  and is gated by an explicit `--profile single`. Phase 1 (the keel import and UI) is tracked in keel's
   `keel-board-v1` change and its `feat-keel-board-sync-v2` follow-up.
 - Sync design: [`docs/SYNC.md`](docs/SYNC.md)
 - Storage boundary: [`docs/STORAGE.md`](docs/STORAGE.md)

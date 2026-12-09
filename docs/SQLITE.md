@@ -3,9 +3,10 @@
 The `sqliteadapter` packages are a first-class dialect adapter: the same domain
 interfaces as `pgadapter`, an owned schema, migrations, tenant predicates,
 leases, health reads and the same conformance suite. It uses
-`modernc.org/sqlite` (pure Go, no cgo). It does **not** claim PostgreSQL parity:
-cross-process behavior, row-level security, push wakeups and performance are
-deliberately different and are documented below.
+`github.com/liustack/sqlite` v0.6.1 (cgo-free, builds with `CGO_ENABLED=0`).
+It does **not** claim PostgreSQL parity: cross-process behavior, row-level
+security, push wakeups and performance are deliberately different and are
+documented below.
 
 SQLite is assembled for **one process**. It deliberately declares
 `CrossProcessLeases=false`; the default cluster profile refuses it with a typed
@@ -200,13 +201,14 @@ may exist during or after the command; stop the process before a cold backup.
 
 ## Packaging
 
-The SQLite driver is pure Go and linked into the normal `board` binary; the
-deployment choice is `--store sqlite --profile single`, not a build tag. The
-pure-Go SQLite translation adds roughly 6 MB to the binary. A separate
+The SQLite driver is cgo-free and linked into the normal `board` binary; the
+deployment choice is `--store sqlite --profile single`, not a build tag. On
+darwin/arm64 with `CGO_ENABLED=0`, the liustack build is 27.5 MB against
+26.7 MB for the modernc build (`cmd/board`), a 0.74 MB increase. A separate
 `board-sqlite` binary (or a build tag) is a possible future packaging choice,
 but it is not implemented: a build-tag-only SQLite path that could leave
 `cmd/board` broken is deliberately avoided. The NOTICE file credits
-`modernc.org/sqlite` (BSD-3-Clause) and SQLite (public domain).
+`github.com/liustack/sqlite` (MIT) and SQLite (public domain).
 
 ## Trade-offs and residual risks
 
