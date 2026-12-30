@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/jixoai/keel-board/automation"
 	"github.com/jixoai/keel-board/log"
-	"github.com/jixoai/keel-board/pgadapter"
 	"github.com/jixoai/keel-board/protocol"
 	"github.com/jixoai/keel-board/server"
 	"github.com/jixoai/keel-board/sqliteadapter"
@@ -36,8 +36,8 @@ type automationFlags struct {
 func registerAutomationFlags(flags *flag.FlagSet) *automationFlags {
 	cfg := &automationFlags{}
 	flags.StringVar(&cfg.tenant, "automation-tenant", "default", "the board tenant watchers and schedules serve")
-	flags.StringVar(&cfg.dsn, "automation-dsn", "", "DSN for automation state (postgres:// or sqlite:/path); empty uses KEEL_AUTOMATION_DSN then the board backend")
-	flags.StringVar(&cfg.schema, "automation-schema", "", "PostgreSQL schema for the automation tables; empty uses the database default")
+	flags.StringVar(&cfg.dsn, "automation-dsn", "", "DSN for automation state (sqlite:/path); empty uses KEEL_AUTOMATION_DSN then the board backend")
+	flags.StringVar(&cfg.schema, "automation-schema", "", "removed: SQLite has no schemas (any value is refused)")
 	flags.DurationVar(&cfg.poll, "automation-poll", time.Second, "how long an idle automation worker waits between passes")
 	flags.DurationVar(&cfg.lease, "automation-lease", automation.DefaultLeaseTTL, "how long a worker holds a delivery or schedule lease")
 	flags.DurationVar(&cfg.actionTimeout, "automation-action-timeout", 2*time.Minute, "how long one watcher action may run before it is retried (must be shorter than the lease)")
@@ -71,8 +71,8 @@ func (r *automationRuntime) options(logger *slog.Logger) *server.AutomationOptio
 // cluster-profile SQLite refusal creates no database file and applies no
 // migration.
 func openAutomationStore(ctx context.Context, cfg storeConfig, profile assemblyProfile, schema string, lease time.Duration) (automation.Store, func(), string, error) {
-	if schema != "" && cfg.Dialect != storePostgres {
-		return nil, nil, "", fmt.Errorf("--automation-schema applies only to PostgreSQL, not %s", cfg.Dialect)
+	if schema != "" {
+		return nil, nil, "", errors.New("--automation-schema was removed with the PostgreSQL backend; SQLite has no schemas")
 	}
 	switch cfg.Dialect {
 	case storeMemory:
@@ -81,22 +81,6 @@ func openAutomationStore(ctx context.Context, cfg storeConfig, profile assemblyP
 			return nil, nil, "", err
 		}
 		return memory, func() {}, "memory", nil
-	case storePostgres:
-		if err := preflightProfile(storePostgres, backendService, "postgres automation", profile); err != nil {
-			return nil, nil, "", err
-		}
-		postgres, err := pgadapter.OpenAutomation(ctx, pgadapter.AutomationOptions{
-			DSN: cfg.DSN, SearchPath: schema,
-			Config: automation.Config{LeaseTTL: lease},
-		})
-		if err != nil {
-			return nil, nil, "", err
-		}
-		if err := requireAdapterCapabilities(postgres, profile); err != nil {
-			postgres.Close()
-			return nil, nil, "", profileError("postgres automation", profile, err)
-		}
-		return postgres, postgres.Close, "postgres", nil
 	case storeSQLite:
 		if err := preflightProfile(storeSQLite, backendService, "sqlite automation", profile); err != nil {
 			return nil, nil, "", err

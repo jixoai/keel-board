@@ -1,79 +1,18 @@
 package automation_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jixoai/keel-board/automation"
-	"github.com/jixoai/keel-board/pgadapter"
 	"github.com/jixoai/keel-board/protocol"
 	"github.com/jixoai/keel-board/sqliteadapter"
 )
-
-func testDSN(t *testing.T) string {
-	t.Helper()
-	for _, name := range []string{"KEEL_BOARD_TEST_DSN", "TEST_DSN"} {
-		if dsn := strings.TrimSpace(os.Getenv(name)); dsn != "" {
-			return dsn
-		}
-	}
-	if strings.TrimSpace(os.Getenv("KEEL_BOARD_SKIP_POSTGRES")) != "" {
-		t.Skip("PostgreSQL tests skipped by KEEL_BOARD_SKIP_POSTGRES; this run is SQLite-only")
-	}
-	if strings.TrimSpace(os.Getenv("CI")) != "" {
-		t.Fatal("CI requires KEEL_BOARD_TEST_DSN (or TEST_DSN); PostgreSQL tests must not be skipped")
-	}
-	t.Skip("PostgreSQL tests skipped: set KEEL_BOARD_TEST_DSN (or TEST_DSN)")
-	return ""
-}
-
-var testSchemaSeq atomic.Uint64
-
-func newTestSchema(t *testing.T, dsn string) string {
-	t.Helper()
-	name := fmt.Sprintf("keel_automation_%d_%d", time.Now().UnixNano(), testSchemaSeq.Add(1))
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	admin, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connecting to PostgreSQL: %v", err)
-	}
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{name}.Sanitize()); err != nil {
-		admin.Close(ctx)
-		t.Fatalf("creating test schema: %v", err)
-	}
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if _, err := admin.Exec(cleanupCtx, "DROP SCHEMA "+pgx.Identifier{name}.Sanitize()+" CASCADE"); err != nil {
-			t.Logf("dropping test schema %s: %v", name, err)
-		}
-		_ = admin.Close(cleanupCtx)
-	})
-	return name
-}
-
-func openPostgres(t *testing.T, dsn, schema string, cfg automation.Config) *pgadapter.Automation {
-	t.Helper()
-	postgres, err := pgadapter.OpenAutomation(t.Context(), pgadapter.AutomationOptions{
-		DSN: dsn, SearchPath: schema, Config: cfg,
-	})
-	if err != nil {
-		t.Fatalf("opening PostgreSQL automation store: %v", err)
-	}
-	t.Cleanup(postgres.Close)
-	return postgres
-}
 
 // testConfig is the low-latency policy contract tests use: a failed attempt is
 // due immediately unless a test asks for a backoff.
@@ -92,11 +31,6 @@ func withStores(t *testing.T, cfg automation.Config, fn func(t *testing.T, store
 			t.Fatalf("new memory store: %v", err)
 		}
 		fn(t, memory)
-	})
-	t.Run("postgres", func(t *testing.T) {
-		dsn := testDSN(t)
-		schema := newTestSchema(t, dsn)
-		fn(t, openPostgres(t, dsn, schema, cfg))
 	})
 	// SQLite declares no cross-process leases, so its assembly is one process.
 	// These contract tests are single-process: a fresh file per test is the
@@ -126,47 +60,6 @@ func testSchedule(id string, next time.Time) automation.Schedule {
 		Tenant: "t1", ID: id, Channel: "work", Text: "scheduled",
 		Labels: map[string]string{"kind": "reminder"}, Creator: "local:user:alice",
 		NextRunAt: next,
-	}
-}
-
-func TestPostgresMigrationAndRLS(t *testing.T) {
-	dsn := testDSN(t)
-	schema := newTestSchema(t, dsn)
-	first, err := pgadapter.OpenAutomation(t.Context(), pgadapter.AutomationOptions{
-		DSN: dsn, SearchPath: schema, Config: testConfig(),
-	})
-	if err != nil {
-		t.Fatalf("first open: %v", err)
-	}
-	first.Close()
-	second, err := pgadapter.OpenAutomation(t.Context(), pgadapter.AutomationOptions{
-		DSN: dsn, SearchPath: schema, Config: testConfig(),
-	})
-	if err != nil {
-		t.Fatalf("second open: %v", err)
-	}
-	t.Cleanup(second.Close)
-	ctx := t.Context()
-	admin, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect for schema check: %v", err)
-	}
-	defer admin.Close(ctx)
-	for _, table := range []string{"board_watchers", "board_watch_deliveries", "board_schedules"} {
-		var rls, forced bool
-		err := admin.QueryRow(ctx, `
-			SELECT c.relrowsecurity, c.relforcerowsecurity
-			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&rls, &forced)
-		if err != nil {
-			t.Fatalf("checking %s RLS: %v", table, err)
-		}
-		if !rls || !forced {
-			t.Fatalf("%s RLS = %v, forced = %v; want true, true", table, rls, forced)
-		}
-	}
-	if _, err := second.CreateWatcher(ctx, testWatcher("after-restart")); err != nil {
-		t.Fatalf("write after the second migration: %v", err)
 	}
 }
 
@@ -657,61 +550,6 @@ func TestScheduleLeaseExpiry(t *testing.T) {
 	})
 }
 
-func TestPostgresRestartRecoversCursorAndLease(t *testing.T) {
-	dsn := testDSN(t)
-	schema := newTestSchema(t, dsn)
-	cfg := testConfig()
-	// Seconds, not milliseconds: the post-reopen lease must survive the
-	// assertions below while `go test -count=10` runs packages in parallel.
-	// A 150ms lease made the recovered ack itself flaky.
-	cfg.LeaseTTL = 2 * time.Second
-	first, err := pgadapter.OpenAutomation(t.Context(), pgadapter.AutomationOptions{
-		DSN: dsn, SearchPath: schema, Config: cfg,
-	})
-	if err != nil {
-		t.Fatalf("first open: %v", err)
-	}
-	watcher := testWatcher("alerts")
-	watcher.Cursor = 1
-	if _, err := first.CreateWatcher(t.Context(), watcher); err != nil {
-		first.Close()
-		t.Fatalf("create: %v", err)
-	}
-	if added, err := first.AdvanceWatcher(t.Context(), "t1", "alerts", 5, []uint64{2, 4}); err != nil || added != 2 {
-		first.Close()
-		t.Fatalf("advance = %d, %v", added, err)
-	}
-	leased, err := first.LeaseDeliveries(t.Context(), "t1", 10, "crashed")
-	if err != nil || len(leased) != 1 || leased[0].EventSeq != 2 {
-		first.Close()
-		t.Fatalf("lease before restart = %+v, %v", leased, err)
-	}
-	first.Close()
-	time.Sleep(2500 * time.Millisecond)
-
-	second, err := pgadapter.OpenAutomation(t.Context(), pgadapter.AutomationOptions{
-		DSN: dsn, SearchPath: schema, Config: cfg,
-	})
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	t.Cleanup(second.Close)
-	stored, found, err := second.Watcher(t.Context(), "t1", "alerts")
-	if err != nil || !found || stored.Cursor != 5 || !stored.CursorSet {
-		t.Fatalf("watcher after restart = %+v, %v, %v", stored, found, err)
-	}
-	again, err := second.LeaseDeliveries(t.Context(), "t1", 10, "recovered")
-	if err != nil || len(again) != 1 || again[0].EventSeq != 2 || again[0].Lease == leased[0].Lease {
-		t.Fatalf("lease after restart = %+v, %v", again, err)
-	}
-	if _, err := second.AckDelivery(t.Context(), "t1", "alerts", 2, leased[0].Lease, nil); !errors.Is(err, automation.ErrLeaseLost) {
-		t.Fatalf("crashed ack = %v, want ErrLeaseLost", err)
-	}
-	if _, err := second.AckDelivery(t.Context(), "t1", "alerts", 2, again[0].Lease, nil); err != nil {
-		t.Fatalf("recovered ack: %v", err)
-	}
-}
-
 func TestRenewDeliveryContract(t *testing.T) {
 	cfg := testConfig()
 	cfg.LeaseTTL = 2 * time.Second
@@ -853,109 +691,6 @@ func TestCrossTenantWritesAreNotFound(t *testing.T) {
 			t.Fatalf("foreign schedule lease = %+v, %v", jobs, err)
 		}
 	})
-}
-
-func TestPostgresRLSTenantIsolation(t *testing.T) {
-	dsn := testDSN(t)
-	schema := newTestSchema(t, dsn)
-	store := openPostgres(t, dsn, schema, testConfig())
-	ctx := t.Context()
-	for _, tenant := range []string{"tenant-a", "tenant-b"} {
-		watcher := testWatcher("rls-" + tenant)
-		watcher.Tenant = tenant
-		if _, err := store.CreateWatcher(ctx, watcher); err != nil {
-			t.Fatalf("create %s: %v", tenant, err)
-		}
-	}
-	admin, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = admin.Close(cleanup)
-	})
-	if _, err := admin.Exec(ctx, `SET search_path TO `+pgx.Identifier{schema}.Sanitize()); err != nil {
-		t.Fatalf("set search_path: %v", err)
-	}
-	var currentUser string
-	if err := admin.QueryRow(ctx, `SELECT current_user`).Scan(&currentUser); err != nil {
-		t.Fatalf("current_user: %v", err)
-	}
-	role := fmt.Sprintf("keel_automation_rls_%d", time.Now().UnixNano())
-	roleIdent := pgx.Identifier{role}.Sanitize()
-	userIdent := pgx.Identifier{currentUser}.Sanitize()
-	if _, err := admin.Exec(ctx, `CREATE ROLE `+roleIdent+` NOLOGIN`); err != nil {
-		t.Fatalf("create role: %v", err)
-	}
-	if _, err := admin.Exec(ctx, `GRANT `+roleIdent+` TO `+userIdent); err != nil {
-		admin.Exec(ctx, `DROP ROLE `+roleIdent)
-		t.Fatalf("grant role: %v", err)
-	}
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, _ = admin.Exec(cleanup, `DROP OWNED BY `+roleIdent)
-		_, _ = admin.Exec(cleanup, `REVOKE `+roleIdent+` FROM `+userIdent)
-		if _, err := admin.Exec(cleanup, `DROP ROLE `+roleIdent); err != nil {
-			t.Logf("dropping role %s: %v", role, err)
-		}
-	})
-	schemaIdent := pgx.Identifier{schema}.Sanitize()
-	if _, err := admin.Exec(ctx, `GRANT USAGE ON SCHEMA `+schemaIdent+` TO `+roleIdent); err != nil {
-		t.Fatalf("grant schema: %v", err)
-	}
-	if _, err := admin.Exec(ctx, `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA `+schemaIdent+` TO `+roleIdent); err != nil {
-		t.Fatalf("grant tables: %v", err)
-	}
-
-	// A restricted role sees only the tenant it set.
-	tx, err := admin.Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `SET LOCAL ROLE `+roleIdent); err != nil {
-		tx.Rollback(ctx)
-		t.Fatalf("set role: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `SELECT set_config('keel.tenant_id', 'tenant-a', true)`); err != nil {
-		tx.Rollback(ctx)
-		t.Fatalf("set tenant: %v", err)
-	}
-	var visible int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM board_watchers`).Scan(&visible); err != nil {
-		tx.Rollback(ctx)
-		t.Fatalf("count: %v", err)
-	}
-	if visible != 1 {
-		tx.Rollback(ctx)
-		t.Fatalf("tenant-a visible watchers = %d, want 1", visible)
-	}
-	_, insertErr := tx.Exec(ctx, `
-		INSERT INTO board_watchers (tenant_id, watcher_id, channel, action)
-		VALUES ('tenant-b', 'forged', 'work', '{"name":"post"}'::jsonb)`)
-	if insertErr == nil {
-		tx.Rollback(ctx)
-		t.Fatal("a cross-tenant insert succeeded under tenant-a's setting")
-	}
-	tx.Rollback(ctx)
-
-	// With no tenant setting the policy matches nothing.
-	tx, err = admin.Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin unset: %v", err)
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SET LOCAL ROLE `+roleIdent); err != nil {
-		t.Fatalf("set role unset: %v", err)
-	}
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM board_watchers`).Scan(&visible); err != nil {
-		t.Fatalf("count unset: %v", err)
-	}
-	if visible != 0 {
-		t.Fatalf("unset tenant visible watchers = %d, want 0", visible)
-	}
 }
 
 func TestScheduleCreationKeyContract(t *testing.T) {

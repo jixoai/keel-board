@@ -20,20 +20,12 @@ jobs:
       group: ci-test-${{ github.ref }}
       cancel-in-progress: true
     runs-on: [self-hosted, macOS]
-    env:
-      # The org self-hosted runner (mac-ext-01) has PostgreSQL 18 on the
-      # loopback interface. Tests create and drop their own schemas.
-      KEEL_BOARD_TEST_DSN: postgres://kzf@127.0.0.1:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: false
-      - name: postgres
-        run: |
-          command -v pg_isready >/dev/null 2>&1 || export PATH="/opt/homebrew/bin:$PATH"
-          pg_isready -h 127.0.0.1 -p 5432
       - name: gofmt
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: vet
@@ -60,15 +52,14 @@ jobs:
 
   sqlite:
     # SQLite needs no service and no cgo. This job proves the adapter and the
-    # single-process assembly everywhere; PostgreSQL tests are explicitly
-    # opted out (KEEL_BOARD_SKIP_POSTGRES), never silently skipped elsewhere.
+    # single-process assembly everywhere; PostgreSQL was removed (keel #749),
+    # so every durable test runs on SQLite files.
     concurrency:
       group: ci-sqlite-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "0"
-      KEEL_BOARD_SKIP_POSTGRES: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -100,18 +91,12 @@ jobs:
       cancel-in-progress: false
     runs-on: [self-hosted, macOS]
     timeout-minutes: 120
-    env:
-      KEEL_BOARD_TEST_DSN: postgres://kzf@127.0.0.1:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: false
-      - name: postgres
-        run: |
-          command -v pg_isready >/dev/null 2>&1 || export PATH="/opt/homebrew/bin:$PATH"
-          pg_isready -h 127.0.0.1 -p 5432
       - name: stress (-count=10)
         run: go test -count=10 -timeout=30m ./store ./log ./syncstore ./automation ./conformance
       - name: cleanup go cache

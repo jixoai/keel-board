@@ -25,7 +25,7 @@ func TestResolveStoreConfig(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "auto memory", dialect: storeMemory},
-		{name: "auto postgres", dsn: "postgres://user:pass@localhost:5432/board?sslmode=disable", dialect: storePostgres},
+		{name: "auto postgres refused", dsn: "postgres://user:pass@localhost:5432/board?sslmode=disable", wantErr: true},
 		{name: "auto sqlite", dsn: "sqlite:/tmp/board.db", dialect: storeSQLite, path: "/tmp/board.db"},
 		{name: "auto sqlite uppercase", dsn: "SQLITE:/tmp/board.db", dialect: storeSQLite, path: "/tmp/board.db"},
 		{name: "auto file uri uppercase", dsn: "FILE:/tmp/board.db", dialect: storeSQLite, path: "/tmp/board.db"},
@@ -33,9 +33,9 @@ func TestResolveStoreConfig(t *testing.T) {
 		{name: "auto sqlite fragment refused", dsn: "sqlite:/tmp/board.db#frag", wantErr: true},
 		{name: "auto plain path", dsn: "board.db", wantErr: true},
 		{name: "auto unknown scheme", dsn: "mysql://localhost/board", wantErr: true},
-		{name: "postgres explicit", kind: "postgres", dsn: "postgresql://localhost/board", dialect: storePostgres},
-		{name: "postgres wrong scheme", kind: "postgres", dsn: "sqlite:/tmp/board.db", wantErr: true},
-		{name: "postgres without dsn", kind: "postgres", wantErr: true},
+		{name: "postgres explicit refused", kind: "postgres", dsn: "postgresql://localhost/board", wantErr: true},
+		{name: "postgres kind refuses sqlite dsn", kind: "postgres", dsn: "sqlite:/tmp/board.db", wantErr: true},
+		{name: "postgres without dsn refused", kind: "postgres", wantErr: true},
 		{name: "sqlite explicit plain path", kind: "sqlite", dsn: "/tmp/board.db", dialect: storeSQLite, path: "/tmp/board.db"},
 		{name: "sqlite without dsn", kind: "sqlite", wantErr: true},
 		{name: "sqlite query params refused", kind: "sqlite", dsn: "sqlite:/tmp/board.db?mode=ro", wantErr: true},
@@ -209,7 +209,7 @@ func TestValidateDevSelection(t *testing.T) {
 	}
 }
 
-func TestSchemaFlagsOnlyApplyToPostgres(t *testing.T) {
+func TestSchemaFlagsAreRemoved(t *testing.T) {
 	board := storeConfig{Dialect: storeSQLite, DSN: filepath.Join(t.TempDir(), "board.db"), BusyTimeout: time.Second}
 	syncFlagsValue := &syncFlags{
 		tenant:  "t1",
@@ -218,10 +218,10 @@ func TestSchemaFlagsOnlyApplyToPostgres(t *testing.T) {
 		mirrors: []string{"slack=C1:support"},
 	}
 	if _, err := buildSyncOptions(t.Context(), syncFlagsValue, "t1", board, profileSingle, time.Second); err == nil {
-		t.Fatal("--sync-schema should be refused for a non-PostgreSQL sync store")
+		t.Fatal("--sync-schema should be refused: SQLite has no schemas")
 	}
 	automationFlagsValue := &automationFlags{tenant: "t1", schema: "automation"}
 	if _, err := buildAutomation(t.Context(), automationFlagsValue, board, profileSingle, time.Second); err == nil {
-		t.Fatal("--automation-schema should be refused for a non-PostgreSQL automation store")
+		t.Fatal("--automation-schema should be refused: SQLite has no schemas")
 	}
 }

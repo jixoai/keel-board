@@ -25,14 +25,13 @@ import (
 // no seam for a platform endpoint (and the harness must not modify product
 // code); those scenarios use the harness-hosted server instead.
 type realBoard struct {
-	bin    string
-	dsn    string
-	schema string
-	addr   string
-	cmd    *exec.Cmd
-	logs   *syncBuffer
-	done   chan error
-	base   string
+	bin  string
+	dsn  string
+	addr string
+	cmd  *exec.Cmd
+	logs *syncBuffer
+	done chan error
+	base string
 }
 
 // buildBoardBinary builds the production command into outDir.
@@ -84,8 +83,8 @@ func findRepoRoot() (string, error) {
 }
 
 // newRealBoard prepares a process handle; Start launches it.
-func newRealBoard(bin, dsn, schema string) *realBoard {
-	return &realBoard{bin: bin, dsn: dsn, schema: schema, logs: &syncBuffer{}}
+func newRealBoard(bin, dsn string) *realBoard {
+	return &realBoard{bin: bin, dsn: dsn, logs: &syncBuffer{}}
 }
 
 // Start launches board serve on a free loopback port and waits for discovery.
@@ -94,14 +93,13 @@ func (r *realBoard) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	dsn, err := schemaDSN(r.dsn, r.schema)
-	if err != nil {
-		return err
-	}
+	dsn := r.dsn
 	r.addr = fmt.Sprintf("127.0.0.1:%d", port)
 	r.base = "http://" + r.addr
 	command := exec.Command(r.bin, "serve",
 		"--addr", r.addr,
+		"--store", "sqlite",
+		"--profile", "single",
 		"--dsn", dsn,
 		"--sync-dsn", dsn,
 		"--sync-key", "slack=slack",

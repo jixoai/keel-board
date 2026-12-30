@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jixoai/keel-board/pgadapter"
 	"github.com/jixoai/keel-board/server"
 	"github.com/jixoai/keel-board/sqliteadapter"
 	boardsync "github.com/jixoai/keel-board/sync"
@@ -42,8 +41,8 @@ type syncFlags struct {
 func registerSyncFlags(flags *flag.FlagSet) *syncFlags {
 	cfg := &syncFlags{}
 	flags.StringVar(&cfg.tenant, "sync-tenant", "default", "the board tenant sync serves")
-	flags.StringVar(&cfg.dsn, "sync-dsn", "", "DSN for sync state (postgres:// or sqlite:/path); empty uses KEEL_SYNC_DSN then the board backend")
-	flags.StringVar(&cfg.schema, "sync-schema", "", "PostgreSQL schema for the sync tables; empty uses the database default")
+	flags.StringVar(&cfg.dsn, "sync-dsn", "", "DSN for sync state (sqlite:/path); empty uses KEEL_SYNC_DSN then the board backend")
+	flags.StringVar(&cfg.schema, "sync-schema", "", "removed: SQLite has no schemas (any value is refused)")
 	flags.Func("sync-key", "a connection key and platform, key=platform (repeatable)", func(value string) error {
 		cfg.keys = append(cfg.keys, value)
 		return nil
@@ -336,8 +335,8 @@ func splitList(value string) []string {
 // capability preflight runs before OpenSync, so a cluster-profile SQLite
 // refusal creates no database file and applies no migration.
 func openSyncStore(ctx context.Context, cfg storeConfig, profile assemblyProfile, schema string) (syncstore.Store, func(), string, error) {
-	if schema != "" && cfg.Dialect != storePostgres {
-		return nil, nil, "", fmt.Errorf("--sync-schema applies only to PostgreSQL, not %s", cfg.Dialect)
+	if schema != "" {
+		return nil, nil, "", errors.New("--sync-schema was removed with the PostgreSQL backend; SQLite has no schemas")
 	}
 	switch cfg.Dialect {
 	case storeMemory:
@@ -346,21 +345,6 @@ func openSyncStore(ctx context.Context, cfg storeConfig, profile assemblyProfile
 			return nil, nil, "", err
 		}
 		return memory, func() {}, "memory", nil
-	case storePostgres:
-		if err := preflightProfile(storePostgres, backendService, "postgres sync", profile); err != nil {
-			return nil, nil, "", err
-		}
-		postgres, err := pgadapter.OpenSync(ctx, pgadapter.SyncOptions{
-			DSN: cfg.DSN, SearchPath: schema,
-		})
-		if err != nil {
-			return nil, nil, "", err
-		}
-		if err := requireAdapterCapabilities(postgres, profile); err != nil {
-			postgres.Close()
-			return nil, nil, "", profileError("postgres sync", profile, err)
-		}
-		return postgres, postgres.Close, "postgres", nil
 	case storeSQLite:
 		if err := preflightProfile(storeSQLite, backendService, "sqlite sync", profile); err != nil {
 			return nil, nil, "", err

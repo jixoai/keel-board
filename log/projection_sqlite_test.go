@@ -2,96 +2,63 @@ package log
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/jixoai/keel-board/pgadapter/logstore"
-	"os"
+	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5"
+	sqlitedb "github.com/jixoai/keel-board/sqliteadapter/db"
+	sqlitelogstore "github.com/jixoai/keel-board/sqliteadapter/logstore"
 	"github.com/jixoai/keel-board/store"
 )
 
-// pgTestDSN returns the PostgreSQL DSN these tests run against, or skips
-// them. CI must set a DSN; a missing one fails there rather than skipping.
-func pgTestDSN(t *testing.T) string {
+// openSQLiteTestStore opens a fresh SQLite log file for one test. The
+// projection tests run on SQLite, the only durable backend after the
+// PostgreSQL removal.
+func openSQLiteTestStore(t *testing.T) *sqlitelogstore.LogStore {
 	t.Helper()
-	for _, name := range []string{"KEEL_BOARD_TEST_DSN", "TEST_DSN"} {
-		if dsn := strings.TrimSpace(os.Getenv(name)); dsn != "" {
-			return dsn
-		}
-	}
-	if strings.TrimSpace(os.Getenv("KEEL_BOARD_SKIP_POSTGRES")) != "" {
-		t.Skip("PostgreSQL tests skipped by KEEL_BOARD_SKIP_POSTGRES; this run is SQLite-only")
-	}
-	if strings.TrimSpace(os.Getenv("CI")) != "" {
-		t.Fatal("CI requires KEEL_BOARD_TEST_DSN (or TEST_DSN); projection tests must not skip PostgreSQL")
-	}
-	t.Skip("PostgreSQL projection tests skipped: set KEEL_BOARD_TEST_DSN (or TEST_DSN), for example postgres://localhost:5432/postgres?sslmode=disable")
-	return ""
+	return openSQLiteTestStoreAt(t, filepath.Join(t.TempDir(), "board.db"))
 }
 
-// pgSchemaSeq keeps generated schema names unique within one process.
-var pgSchemaSeq atomic.Uint64
-
-// newPGTestSchema creates a schema for one test and drops it after.
-func newPGTestSchema(t *testing.T, dsn string) string {
+// openSQLiteTestStoreAt opens one SQLite log file; calling it twice on the
+// same path gives two handles to the same durable log.
+func openSQLiteTestStoreAt(t *testing.T, path string) *sqlitelogstore.LogStore {
 	t.Helper()
-	name := fmt.Sprintf("keel_board_projection_%d_%d", time.Now().UnixNano(), pgSchemaSeq.Add(1))
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	admin, err := pgx.Connect(ctx, dsn)
+	handle, err := sqlitelogstore.OpenLog(t.Context(), sqlitelogstore.LogOptions{Path: path})
 	if err != nil {
-		t.Fatalf("connecting to PostgreSQL: %v", err)
+		t.Fatalf("opening SQLite store: %v", err)
 	}
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{name}.Sanitize()); err != nil {
-		admin.Close(ctx)
-		t.Fatalf("creating test schema: %v", err)
-	}
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if _, err := admin.Exec(cleanupCtx, "DROP SCHEMA "+pgx.Identifier{name}.Sanitize()+" CASCADE"); err != nil {
-			t.Logf("dropping test schema %s: %v", name, err)
-		}
-		_ = admin.Close(cleanupCtx)
-	})
-	return name
+	t.Cleanup(handle.Close)
+	return handle
 }
 
-// openPGTestStore opens a pool on the test schema and closes it after.
-func openPGTestStore(t *testing.T, dsn, schema string) *pglogstore.LogStore {
+// openSQLiteTestFile opens the same file twice so a test can tamper with the
+// stored rows through a second handle, as an operator or bug might.
+func openSQLiteTestFile(t *testing.T, path string) *sqlitedb.DB {
 	t.Helper()
-	postgres, err := pglogstore.OpenLog(t.Context(), pglogstore.LogOptions{DSN: dsn, SearchPath: schema})
+	handle, err := sqlitedb.Open(t.Context(), sqlitedb.Options{Path: path})
 	if err != nil {
-		t.Fatalf("opening PostgreSQL store: %v", err)
+		t.Fatalf("opening SQLite file: %v", err)
 	}
-	t.Cleanup(postgres.Close)
-	return postgres
+	t.Cleanup(func() { _ = handle.Close() })
+	return handle
 }
 
-// connectPGTestSchema opens a bare connection on the test schema, for the
-// tampering only a test should do.
-func connectPGTestSchema(t *testing.T, dsn, schema string) *pgx.Conn {
+// tamperSQLite executes one statement directly on the SQLite file.
+func tamperSQLite(t *testing.T, db *sqlitedb.DB, statement string, args ...any) {
 	t.Helper()
-	config, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		t.Fatalf("parsing the test DSN: %v", err)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), statement, args...)
+		return err
+	}); err != nil {
+		t.Fatalf("tampering: %v", err)
 	}
-	config.RuntimeParams["search_path"] = pgx.Identifier{schema}.Sanitize()
-	conn, err := pgx.ConnectConfig(t.Context(), config)
-	if err != nil {
-		t.Fatalf("connecting to the test schema: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(context.Background()) })
-	return conn
 }
 
-// appendProjectionMessage appends one message through the board.
+// appendProjectionMessage appends one message through the board.// appendProjectionMessage appends one message through the board.
 func appendProjectionMessage(t *testing.T, board *Board, tenant, text string) uint64 {
 	t.Helper()
 	var id uint64
@@ -110,10 +77,9 @@ func appendProjectionMessage(t *testing.T, board *Board, tenant, text string) ui
 	return id
 }
 
-func TestPostgresProjectionCheckAndRebuild(t *testing.T) {
-	dsn := pgTestDSN(t)
-	schema := newPGTestSchema(t, dsn)
-	events := openPGTestStore(t, dsn, schema)
+func TestSQLiteProjectionCheckAndRebuild(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.db")
+	events := openSQLiteTestStoreAt(t, path)
 	board := newProjectionBoard(events)
 	root, _ := seedProjection(t, board, "default")
 	before := recordCount(t, events, "default")
@@ -145,10 +111,9 @@ func TestPostgresProjectionCheckAndRebuild(t *testing.T) {
 	}
 }
 
-func TestPostgresProjectionLagAndRebuild(t *testing.T) {
-	dsn := pgTestDSN(t)
-	schema := newPGTestSchema(t, dsn)
-	events := openPGTestStore(t, dsn, schema)
+func TestSQLiteProjectionLagAndRebuild(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.db")
+	events := openSQLiteTestStoreAt(t, path)
 	board := newProjectionBoard(events)
 	root, reply := seedProjection(t, board, "default")
 	records, err := events.Load(t.Context(), "default")
@@ -182,20 +147,17 @@ func TestPostgresProjectionLagAndRebuild(t *testing.T) {
 	}
 }
 
-func TestPostgresInconsistentHeadRejectsWrites(t *testing.T) {
-	dsn := pgTestDSN(t)
-	schema := newPGTestSchema(t, dsn)
-	events := openPGTestStore(t, dsn, schema)
-	conn := connectPGTestSchema(t, dsn, schema)
+func TestSQLiteInconsistentHeadRejectsWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.db")
+	events := openSQLiteTestStoreAt(t, path)
+	conn := openSQLiteTestFile(t, path)
 	board := newProjectionBoard(events)
 	message := appendProjectionMessage(t, board, "default", "one")
 	corruptProjection(t, board, "default", message)
 
 	// Move the head row without an event: the store must refuse to extend the
 	// log.
-	if _, err := conn.Exec(t.Context(), `UPDATE board_heads SET seq = seq + 1 WHERE tenant_id = $1`, "default"); err != nil {
-		t.Fatalf("tampering with the head: %v", err)
-	}
+	tamperSQLite(t, conn, `UPDATE board_heads SET seq = seq + 1 WHERE tenant_id = ?1`, "default")
 	err := board.Update(t.Context(), "default", UpdateOptions{}, func(tx *Tx) error {
 		id := tx.NextID(0)
 		tx.Emit(EventMessagePosted, &MessagePostedPayload{
@@ -228,9 +190,7 @@ func TestPostgresInconsistentHeadRejectsWrites(t *testing.T) {
 
 	// Restoring the head makes a rebuild work again, and it repairs the
 	// deliberately corrupted cache.
-	if _, err := conn.Exec(t.Context(), `UPDATE board_heads SET seq = 1 WHERE tenant_id = $1`, "default"); err != nil {
-		t.Fatalf("restoring the head: %v", err)
-	}
+	tamperSQLite(t, conn, `UPDATE board_heads SET seq = 1 WHERE tenant_id = ?1`, "default")
 	rebuilt, err := board.Rebuild(t.Context(), "default")
 	if err != nil || !rebuilt.Consistent {
 		t.Fatalf("rebuild after restore: %+v, %v", rebuilt, err)
@@ -244,20 +204,17 @@ func TestPostgresInconsistentHeadRejectsWrites(t *testing.T) {
 	}
 }
 
-func TestPostgresMissingTailRejectsWrites(t *testing.T) {
-	dsn := pgTestDSN(t)
-	schema := newPGTestSchema(t, dsn)
-	events := openPGTestStore(t, dsn, schema)
-	conn := connectPGTestSchema(t, dsn, schema)
+func TestSQLiteMissingTailRejectsWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.db")
+	events := openSQLiteTestStoreAt(t, path)
+	conn := openSQLiteTestFile(t, path)
 	board := newProjectionBoard(events)
 	message := appendProjectionMessage(t, board, "default", "one")
 	appendProjectionMessage(t, board, "default", "two")
 	corruptProjection(t, board, "default", message)
 
 	// Remove the newest event; the head row now names a seq the log lacks.
-	if _, err := conn.Exec(t.Context(), `DELETE FROM board_events WHERE tenant_id = $1 AND seq = 2`, "default"); err != nil {
-		t.Fatalf("deleting the tail: %v", err)
-	}
+	tamperSQLite(t, conn, `DELETE FROM board_events WHERE tenant_id = ?1 AND seq = 2`, "default")
 	err := board.Update(t.Context(), "default", UpdateOptions{}, func(tx *Tx) error {
 		id := tx.NextID(0)
 		tx.Emit(EventMessagePosted, &MessagePostedPayload{
@@ -284,11 +241,10 @@ func TestPostgresMissingTailRejectsWrites(t *testing.T) {
 	}
 }
 
-func TestPostgresIntegrityDirections(t *testing.T) {
-	dsn := pgTestDSN(t)
-	schema := newPGTestSchema(t, dsn)
-	events := openPGTestStore(t, dsn, schema)
-	conn := connectPGTestSchema(t, dsn, schema)
+func TestSQLiteIntegrityDirections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.db")
+	events := openSQLiteTestStoreAt(t, path)
+	conn := openSQLiteTestFile(t, path)
 	board := newProjectionBoard(events)
 
 	for _, tc := range []struct {
@@ -300,9 +256,7 @@ func TestPostgresIntegrityDirections(t *testing.T) {
 	} {
 		t.Run(tc.tenant, func(t *testing.T) {
 			message := appendProjectionMessage(t, board, tc.tenant, "one")
-			if _, err := conn.Exec(t.Context(), tc.tamper, tc.tenant); err != nil {
-				t.Fatalf("tampering: %v", err)
-			}
+			tamperSQLite(t, conn, strings.ReplaceAll(tc.tamper, "$1", "?1"), tc.tenant)
 			integrity, err := events.Integrity(t.Context(), tc.tenant)
 			if err != nil {
 				t.Fatalf("integrity: %v", err)
@@ -335,10 +289,9 @@ func TestPostgresIntegrityDirections(t *testing.T) {
 	}
 }
 
-func TestPostgresRebuildSurvivesACanceledLoad(t *testing.T) {
-	dsn := pgTestDSN(t)
-	schema := newPGTestSchema(t, dsn)
-	events := openPGTestStore(t, dsn, schema)
+func TestSQLiteRebuildSurvivesACanceledLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.db")
+	events := openSQLiteTestStoreAt(t, path)
 	board := newProjectionBoard(events)
 	root, _ := seedProjection(t, board, "default")
 	corruptProjection(t, board, "default", root)
@@ -360,11 +313,10 @@ func TestPostgresRebuildSurvivesACanceledLoad(t *testing.T) {
 	}
 }
 
-func TestPostgresRebuildWithConcurrentWrites(t *testing.T) {
-	dsn := pgTestDSN(t)
-	schema := newPGTestSchema(t, dsn)
-	writerStore := openPGTestStore(t, dsn, schema)
-	rebuilderStore := openPGTestStore(t, dsn, schema)
+func TestSQLiteRebuildWithConcurrentWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.db")
+	writerStore := openSQLiteTestStoreAt(t, path)
+	rebuilderStore := openSQLiteTestStoreAt(t, path)
 	writer := newProjectionBoard(writerStore)
 	rebuilder := newProjectionBoard(rebuilderStore)
 
@@ -422,10 +374,9 @@ func TestPostgresRebuildWithConcurrentWrites(t *testing.T) {
 	}
 }
 
-func TestPostgresRebuildIsTenantScoped(t *testing.T) {
-	dsn := pgTestDSN(t)
-	schema := newPGTestSchema(t, dsn)
-	events := openPGTestStore(t, dsn, schema)
+func TestSQLiteRebuildIsTenantScoped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.db")
+	events := openSQLiteTestStoreAt(t, path)
 	board := newProjectionBoard(events)
 	rootA, _ := seedProjection(t, board, "a")
 	seedProjection(t, board, "b")

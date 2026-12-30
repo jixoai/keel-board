@@ -1045,7 +1045,7 @@ func (e *e2eEnv) scenarioSlackRestart() {
 			e.harness.Stop()
 			release()
 			step.Note("harness 已停止（server/store/workers/registry 全部丢弃）")
-			downID, err := appendBoardReply(e.ctx, e.dsn, e.harnessSchema, parseRef(root.Message.ID), "WRITTEN-WHILE-DOWN")
+			downID, err := appendBoardReply(e.ctx, e.harnessDSN, parseRef(root.Message.ID), "WRITTEN-WHILE-DOWN")
 			if err != nil {
 				return err
 			}
@@ -1053,7 +1053,7 @@ func (e *e2eEnv) scenarioSlackRestart() {
 			if err := e.harness.Start(e.ctx); err != nil {
 				return err
 			}
-			step.Note("harness 已用同一 schema 重启（fresh store/board/registry/adapters/workers）")
+			step.Note("harness 已用同一 SQLite 文件重启（fresh store/board/registry/adapters/workers）")
 			err = waitFor(25*time.Second, func() error {
 				posts := e.fake.SlackPosts()
 				blocked := countSlackPosts(posts, "RESTART-BLOCK board reply")

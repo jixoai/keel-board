@@ -3,30 +3,35 @@ package syncstore_test
 import (
 	"context"
 	"fmt"
-	"github.com/jixoai/keel-board/pgadapter/logstore"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/jixoai/keel-board/log"
 	"github.com/jixoai/keel-board/protocol"
 	"github.com/jixoai/keel-board/server"
+	"github.com/jixoai/keel-board/sqliteadapter"
+	sqlitelogstore "github.com/jixoai/keel-board/sqliteadapter/logstore"
 	boardsync "github.com/jixoai/keel-board/sync"
 	"github.com/jixoai/keel-board/sync/fake"
 	"github.com/jixoai/keel-board/syncstore"
 )
 
-// TestPostgresHostRestart proves Host and an outbound worker over PostgreSQL:
-// a mapping, copy, cursor, and pending delivery survive reopening the pool and
+// TestSQLiteHostRestart proves Host and an outbound worker over SQLite: a
+// mapping, copy, cursor and pending delivery survive reopening the file and
 // building fresh process-local objects.
-func TestPostgresHostRestart(t *testing.T) {
-	dsn := testDSN(t)
-	schema := newTestSchema(t, dsn)
-	boardSchema := newTestSchema(t, dsn)
+func TestSQLiteHostRestart(t *testing.T) {
+	dir := t.TempDir()
+	syncPath := filepath.Join(dir, "sync.db")
+	boardPath := filepath.Join(dir, "board.db")
 	cfg := testConfig()
-	store1 := openPostgres(t, dsn, schema, cfg)
-	boardStore1, err := pglogstore.OpenLog(t.Context(), pglogstore.LogOptions{DSN: dsn, SearchPath: boardSchema})
+	store1, err := sqliteadapter.OpenSync(t.Context(), sqliteadapter.SyncOptions{Path: syncPath, Config: cfg})
+	if err != nil {
+		t.Fatalf("open sync store: %v", err)
+	}
+	boardStore1, err := sqlitelogstore.OpenLog(t.Context(), sqlitelogstore.LogOptions{Path: boardPath})
 	if err != nil {
 		t.Fatalf("open board store: %v", err)
 	}
@@ -76,8 +81,11 @@ func TestPostgresHostRestart(t *testing.T) {
 	store1.Close()
 	boardStore1.Close()
 
-	// Second process.
-	store2 := openPostgres(t, dsn, schema, cfg)
+	// Second process: reopen the same file.
+	store2, err := sqliteadapter.OpenSync(t.Context(), sqliteadapter.SyncOptions{Path: syncPath, Config: cfg})
+	if err != nil {
+		t.Fatalf("reopen sync store: %v", err)
+	}
 	t.Cleanup(store2.Close)
 	if cursor, ok, err := store2.Cursor(t.Context(), "t1", "slack", "board-events"); err != nil || !ok || cursor != "7" {
 		t.Fatalf("persisted cursor = %q, %v, %v", cursor, ok, err)
@@ -88,7 +96,7 @@ func TestPostgresHostRestart(t *testing.T) {
 	if _, found, err := store2.Copy(t.Context(), "t1", "slack", channelTarget("C1"), rootID); err != nil || !found {
 		t.Fatalf("persisted copy = %v, %v", found, err)
 	}
-	boardStore2, err := pglogstore.OpenLog(t.Context(), pglogstore.LogOptions{DSN: dsn, SearchPath: boardSchema})
+	boardStore2, err := sqlitelogstore.OpenLog(t.Context(), sqlitelogstore.LogOptions{Path: boardPath})
 	if err != nil {
 		t.Fatalf("reopen board store: %v", err)
 	}
@@ -182,10 +190,13 @@ func refOf(target boardsync.ResolvedTarget) *boardsync.ThreadRef {
 	return &ref
 }
 
-func TestPostgresConcurrentRootImport(t *testing.T) {
-	dsn := testDSN(t)
-	schema := newTestSchema(t, dsn)
-	store := openPostgres(t, dsn, schema, testConfig())
+func TestSQLiteConcurrentRootImport(t *testing.T) {
+	store, err := sqliteadapter.OpenSync(t.Context(), sqliteadapter.SyncOptions{
+		Path: filepath.Join(t.TempDir(), "sync.db"), Config: testConfig(),
+	})
+	if err != nil {
+		t.Fatalf("open sync store: %v", err)
+	}
 	t.Cleanup(store.Close)
 	board := log.New(log.Options{})
 	host := server.NewSyncHost(board, store, server.SyncHostOptions{

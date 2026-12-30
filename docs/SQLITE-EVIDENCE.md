@@ -1,5 +1,9 @@
 # SQLite storage adapter — evidence
 
+> Historical note (jixoai/keel #749): PostgreSQL and `pgadapter` were removed
+after this evidence was captured; the PostgreSQL regression runs recorded below
+no longer apply. The SQLite guarantees remain covered by `go test ./...`.
+
 > Driver note (issue #1): this evidence was captured before the driver
 > cutover, on `modernc.org/sqlite v1.63.0`. The current adapter uses
 > `github.com/liustack/sqlite v0.6.1`; the guarantees recorded here were

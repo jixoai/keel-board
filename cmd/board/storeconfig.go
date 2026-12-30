@@ -6,8 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jixoai/keel-board/pgadapter"
-	"github.com/jixoai/keel-board/pgadapter/logstore"
 	"github.com/jixoai/keel-board/sqliteadapter"
 	db "github.com/jixoai/keel-board/sqliteadapter/db"
 	sqlitelogstore "github.com/jixoai/keel-board/sqliteadapter/logstore"
@@ -20,10 +18,9 @@ import (
 type storeDialect string
 
 const (
-	storeAuto     storeDialect = "auto"
-	storeMemory   storeDialect = "memory"
-	storePostgres storeDialect = "postgres"
-	storeSQLite   storeDialect = "sqlite"
+	storeAuto   storeDialect = "auto"
+	storeMemory storeDialect = "memory"
+	storeSQLite storeDialect = "sqlite"
 )
 
 // storeConfig is one resolved backend: its dialect and, for a durable backend,
@@ -36,7 +33,7 @@ type storeConfig struct {
 }
 
 // String labels the backend in logs and startup output. It never includes a
-// credential: a PostgreSQL DSN is not printed.
+// credential: a SQLite DSN may carry a path, not a secret.
 func (c storeConfig) String() string {
 	if c.Dialect == storeSQLite {
 		return "sqlite:" + c.DSN
@@ -47,9 +44,10 @@ func (c storeConfig) String() string {
 // resolveStoreConfig turns --store and --dsn into one backend. Rules:
 //
 //   - --store auto (or empty) with no DSN is memory, the explicit development
-//     default. With a DSN, its scheme selects postgres or sqlite; anything else
-//     is an error, never a quiet memory fallback.
-//   - --store postgres requires a postgres:// or postgresql:// DSN.
+//     default. With a DSN, its scheme must be sqlite:/file:; anything else is
+//     an error, never a quiet memory fallback or a removed PostgreSQL backend.
+//   - --store postgres is refused: PostgreSQL was removed, SQLite is the only
+//     durable backend.
 //   - --store sqlite requires a DSN; a sqlite:/file:/plain path is accepted and
 //     stored as a filesystem path.
 //   - --store memory refuses a DSN, so a durable request is never served from
@@ -69,28 +67,18 @@ func resolveStoreConfig(kind, dsn string, busy time.Duration) (storeConfig, erro
 		if err != nil {
 			return storeConfig{}, err
 		}
-		if dialect == storeSQLite {
-			path, err := sqlitePath(dsn)
-			if err != nil {
-				return storeConfig{}, err
-			}
-			return storeConfig{Dialect: storeSQLite, DSN: path, BusyTimeout: busy}, nil
+		path, err := sqlitePath(dsn)
+		if err != nil {
+			return storeConfig{}, err
 		}
-		return storeConfig{Dialect: storePostgres, DSN: dsn, BusyTimeout: busy}, nil
+		return storeConfig{Dialect: dialect, DSN: path, BusyTimeout: busy}, nil
 	case storeMemory:
 		if dsn != "" {
-			return storeConfig{}, errors.New("--store memory refuses --dsn; a durable DSN needs --store postgres or --store sqlite")
+			return storeConfig{}, errors.New("--store memory refuses --dsn; a durable DSN needs --store sqlite")
 		}
 		return storeConfig{Dialect: storeMemory, BusyTimeout: busy}, nil
-	case storePostgres:
-		if dsn == "" {
-			return storeConfig{}, errors.New("--store postgres needs --dsn postgres://...")
-		}
-		dialect, err := dialectFromDSN(dsn)
-		if err != nil || dialect != storePostgres {
-			return storeConfig{}, errors.New("--store postgres needs a postgres:// or postgresql:// DSN")
-		}
-		return storeConfig{Dialect: storePostgres, DSN: dsn, BusyTimeout: busy}, nil
+	case storeDialect("postgres"):
+		return storeConfig{}, errors.New("--store postgres was removed: SQLite is the only durable backend; use --store sqlite --profile single")
 	case storeSQLite:
 		if dsn == "" {
 			return storeConfig{}, errors.New("--store sqlite needs --dsn sqlite:/path/to/board.db")
@@ -101,21 +89,22 @@ func resolveStoreConfig(kind, dsn string, busy time.Duration) (storeConfig, erro
 		}
 		return storeConfig{Dialect: storeSQLite, DSN: path, BusyTimeout: busy}, nil
 	default:
-		return storeConfig{}, fmt.Errorf("unknown --store %q (want auto, postgres, sqlite or memory)", kind)
+		return storeConfig{}, fmt.Errorf("unknown --store %q (want auto, sqlite or memory)", kind)
 	}
 }
 
 // dialectFromDSN reads the scheme of a DSN. It never echoes the DSN: a
-// PostgreSQL URL can carry a password.
+// PostgreSQL URL can carry a password. A PostgreSQL scheme is refused with a
+// typed error naming the removal.
 func dialectFromDSN(dsn string) (storeDialect, error) {
 	lower := strings.ToLower(dsn)
 	switch {
 	case strings.HasPrefix(lower, "postgres://"), strings.HasPrefix(lower, "postgresql://"):
-		return storePostgres, nil
+		return "", errors.New("PostgreSQL was removed: SQLite is the only durable backend; use sqlite:/path/to/board.db")
 	case strings.HasPrefix(lower, "sqlite:"), strings.HasPrefix(lower, "file:"):
 		return storeSQLite, nil
 	default:
-		return "", errors.New("unrecognized DSN scheme; use postgres:// or sqlite:/path/to/board.db (or set --store)")
+		return "", errors.New("unrecognized DSN scheme; use sqlite:/path/to/board.db (or set --store)")
 	}
 }
 
@@ -166,11 +155,6 @@ func auxiliaryStore(explicit string, busy time.Duration, cfg storeConfig) (store
 // --dev.
 func declaredCapabilities(dialect storeDialect, backend storeBackend) (storage.Capabilities, bool) {
 	switch dialect {
-	case storePostgres:
-		if backend == backendLog {
-			return pglogstore.DeclaredCapabilities(), true
-		}
-		return pgadapter.DeclaredCapabilities(), true
 	case storeSQLite:
 		if backend == backendLog {
 			return sqlitelogstore.DeclaredCapabilities(), true
