@@ -5,24 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/jixoai/keel-board/pgadapter/logstore"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/jixoai/keel-board/automation"
 	"github.com/jixoai/keel-board/blob"
 	"github.com/jixoai/keel-board/log"
-	"github.com/jixoai/keel-board/pgadapter"
 	"github.com/jixoai/keel-board/protocol"
 	"github.com/jixoai/keel-board/server"
+	"github.com/jixoai/keel-board/sqliteadapter"
+	sqlitelogstore "github.com/jixoai/keel-board/sqliteadapter/logstore"
 	boardsync "github.com/jixoai/keel-board/sync"
 	"github.com/jixoai/keel-board/sync/chatsdk/sidecartest"
 	"github.com/jixoai/keel-board/sync/github"
@@ -34,19 +31,18 @@ import (
 const harnessTenant = "e2e"
 
 // harness is the harness-hosted board server: the real server.New, the real
-// durable syncstore, the real adapters, and the real workers, over PostgreSQL.
-// It mirrors cmd/board's serve wiring (buildSyncOptions/startSyncWorkers); the
-// only difference is that adapter HTTP clients point at the local TLS fake.
+// durable syncstore, the real adapters, and the real workers, over one SQLite
+// file. It mirrors cmd/board's serve wiring (buildSyncOptions/startSyncWorkers);
+// the only difference is that adapter HTTP clients point at the local TLS fake.
 type harness struct {
 	dsn    string
-	schema string
 	tenant string
 
 	fake               *fakePlatform
 	board              *log.Board
-	boardStore         *pglogstore.LogStore
-	syncStore          *pgadapter.SyncStore
-	automationStore    *pgadapter.Automation
+	boardStore         *sqlitelogstore.LogStore
+	syncStore          *sqliteadapter.SyncStore
+	automationStore    *sqliteadapter.Automation
 	automationRegistry *automation.Registry
 	server             *server.Server
 	http               *http.Server
@@ -64,27 +60,46 @@ type harness struct {
 	logger           *slog.Logger
 }
 
-// newHarness returns an unstarted harness over schema and the fake platform.
-func newHarness(fake *fakePlatform, dsn, schema string) *harness {
+// newHarness returns an unstarted harness over one SQLite DSN (sqlite:<path>)
+// and the fake platform.
+func newHarness(fake *fakePlatform, dsn string) *harness {
 	buffer := &syncBuffer{}
 	return &harness{
-		dsn: dsn, schema: schema, tenant: harnessTenant, fake: fake,
+		dsn: dsn, tenant: harnessTenant, fake: fake,
 		logBuf: buffer,
 		logger: slog.New(slog.NewTextHandler(buffer, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	}
 }
 
-// Start opens PostgreSQL, builds the server, and starts its workers.
+// sqlitePathFromDSN turns the harness's sqlite:<path> DSN into a filesystem
+// path.
+func sqlitePathFromDSN(dsn string) (string, error) {
+	trimmed := strings.TrimSpace(dsn)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "sqlite:") {
+		return "", fmt.Errorf("harness expects a sqlite:<path> DSN, got %q", dsn)
+	}
+	path := strings.TrimSpace(trimmed[len("sqlite:"):])
+	if path == "" {
+		return "", fmt.Errorf("empty SQLite path in %q", dsn)
+	}
+	return path, nil
+}
+
+// Start opens the SQLite files, builds the server, and starts its workers.
 func (h *harness) Start(ctx context.Context) error {
-	boardStore, err := pglogstore.OpenLog(ctx, pglogstore.LogOptions{DSN: h.dsn, SearchPath: h.schema})
+	boardPath, err := sqlitePathFromDSN(h.dsn)
+	if err != nil {
+		return err
+	}
+	boardStore, err := sqlitelogstore.OpenLog(ctx, sqlitelogstore.LogOptions{Path: boardPath})
 	if err != nil {
 		return fmt.Errorf("open board store: %w", err)
 	}
 	h.boardStore = boardStore
 	h.board = log.New(log.Options{Store: boardStore, Freshness: -1})
 
-	syncStore, err := pgadapter.OpenSync(ctx, pgadapter.SyncOptions{
-		DSN: h.dsn, SearchPath: h.schema,
+	syncStore, err := sqliteadapter.OpenSync(ctx, sqliteadapter.SyncOptions{
+		Path: boardPath,
 		Config: syncstore.Config{
 			InboundRetry:  boardsync.RetryPolicy{MaxAttempts: 5, BaseDelay: 30 * time.Millisecond, MaxDelay: 120 * time.Millisecond},
 			OutboundRetry: boardsync.RetryPolicy{MaxAttempts: 3, BaseDelay: 30 * time.Millisecond, MaxDelay: 120 * time.Millisecond},
@@ -97,8 +112,8 @@ func (h *harness) Start(ctx context.Context) error {
 	}
 	h.syncStore = syncStore
 
-	automationStore, err := pgadapter.OpenAutomation(ctx, pgadapter.AutomationOptions{
-		DSN: h.dsn, SearchPath: h.schema,
+	automationStore, err := sqliteadapter.OpenAutomation(ctx, sqliteadapter.AutomationOptions{
+		Path: boardPath,
 		Config: automation.Config{
 			Retry:    automation.RetryPolicy{MaxAttempts: 3, BaseDelay: 20 * time.Millisecond, MaxDelay: 120 * time.Millisecond},
 			LeaseTTL: 5 * time.Second,
@@ -186,7 +201,7 @@ func (h *harness) Start(ctx context.Context) error {
 	h.cancel = cancel
 	h.startWorkers(workerCtx)
 	h.startAutomation(workerCtx)
-	h.logger.Info("harness server started", "addr", h.baseURL, "schema", h.schema)
+	h.logger.Info("harness server started", "addr", h.baseURL, "store", h.dsn)
 	return nil
 }
 
@@ -445,61 +460,6 @@ func (h *harness) APIAs(actor, method, path string, body any) (int, []byte, erro
 	return response.StatusCode, data, err
 }
 
-// ---------------------------------------------------------------- schema ----
-
-// createSchema makes a per-run schema and returns a cleanup that drops it.
-func createSchema(ctx context.Context, dsn, schema string) (func(), error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	admin, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		return nil, fmt.Errorf("connect for schema: %w", err)
-	}
-	quoted := pgx.Identifier{schema}.Sanitize()
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+quoted); err != nil {
-		_ = admin.Close(ctx)
-		return nil, fmt.Errorf("create schema %s: %w", schema, err)
-	}
-	cleanup := func() {
-		dropCtx, dropCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer dropCancel()
-		if _, err := admin.Exec(dropCtx, "DROP SCHEMA "+quoted+" CASCADE"); err != nil {
-			fmt.Printf("warning: drop schema %s: %v\n", schema, err)
-		}
-		_ = admin.Close(dropCtx)
-	}
-	return cleanup, nil
-}
-
-// schemaDSN adds a search_path to a URL DSN for the real board serve binary.
-func schemaDSN(dsn, schema string) (string, error) {
-	parsed, err := url.Parse(dsn)
-	if err != nil {
-		return "", fmt.Errorf("KEEL_BOARD_TEST_DSN must be a postgres URL: %w", err)
-	}
-	values := parsed.Query()
-	values.Set("search_path", schema)
-	parsed.RawQuery = values.Encode()
-	return parsed.String(), nil
-}
-
-// redactDSN keeps host/database for the report, never a password or user.
-func redactDSN(dsn string) string {
-	parsed, err := url.Parse(dsn)
-	if err != nil {
-		return "(unparseable DSN)"
-	}
-	user := ""
-	if parsed.User != nil {
-		user = "***@"
-	}
-	query := ""
-	if parsed.RawQuery != "" {
-		query = "?" + parsed.RawQuery
-	}
-	return parsed.Scheme + "://" + user + parsed.Host + parsed.Path + query
-}
-
 // ------------------------------------------------------------- sync views ----
 
 type syncStatusResponse struct {
@@ -613,8 +573,12 @@ func decodeJSON[T any](data []byte) (T, error) {
 
 // appendBoardReply writes a reply directly through the log, simulating another
 // process writing while the harness server is stopped.
-func appendBoardReply(ctx context.Context, dsn, schema string, rootID uint64, text string) (uint64, error) {
-	events, err := pglogstore.OpenLog(ctx, pglogstore.LogOptions{DSN: dsn, SearchPath: schema})
+func appendBoardReply(ctx context.Context, dsn string, rootID uint64, text string) (uint64, error) {
+	path, err := sqlitePathFromDSN(dsn)
+	if err != nil {
+		return 0, err
+	}
+	events, err := sqlitelogstore.OpenLog(ctx, sqlitelogstore.LogOptions{Path: path})
 	if err != nil {
 		return 0, err
 	}

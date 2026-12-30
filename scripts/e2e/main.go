@@ -1,9 +1,9 @@
 // Command e2e is the Phase 0 end-to-end acceptance harness for keel-board.
 //
-// It requires a real PostgreSQL (KEEL_BOARD_TEST_DSN), never Docker, never a
-// real platform. It runs:
+// It requires no database service (SQLite files in a temporary directory),
+// never Docker, never a real platform. It runs:
 //
-//   - the actual `board serve` binary from ./cmd/board, over PostgreSQL;
+//   - the actual `board serve` binary from ./cmd/board, over SQLite;
 //   - a harness-hosted server built from the same product packages
 //     (server.New + syncstore + the Slack/GitHub/Linear adapters + workers),
 //     pointed at a local TLS fake "internet" so every adapter URL validation
@@ -34,17 +34,11 @@ func main() {
 func run() int {
 	var (
 		reportDirFlag = flag.String("report-dir", "", "report directory (default scripts/e2e/out/<timestamp>)")
-		keepSchemas   = flag.Bool("keep-schemas", false, "do not drop the per-run PostgreSQL schemas (debugging)")
+		keepSchemas   = flag.Bool("keep-schemas", false, "keep the per-run SQLite files instead of removing the temp dir (debugging)")
 		injectFailure = flag.Bool("inject-failure", false, "self-test: append a deliberately failing step (verifies non-zero exit and report)")
 	)
 	flag.Parse()
 
-	dsn := strings.TrimSpace(os.Getenv("KEEL_BOARD_TEST_DSN"))
-	if dsn == "" {
-		fmt.Fprintln(os.Stderr, "keel-board e2e: KEEL_BOARD_TEST_DSN is required (a PostgreSQL URL; no Docker is started).")
-		fmt.Fprintln(os.Stderr, "example: KEEL_BOARD_TEST_DSN='postgres://user@127.0.0.1:5432/postgres?sslmode=disable' go run ./scripts/e2e")
-		return 2
-	}
 	root, err := findRepoRoot()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "keel-board e2e:", err)
@@ -65,45 +59,29 @@ func run() int {
 		return 2
 	}
 
+	// SQLite files live in one per-run temporary directory; no database
+	// service or environment variable is required (PostgreSQL was removed).
+	runDir, err := os.MkdirTemp("", "keel-e2e-*")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "keel-board e2e: create run dir:", err)
+		return 2
+	}
+	if !*keepSchemas {
+		defer os.RemoveAll(runDir)
+	}
+	harnessDSN := "sqlite:" + filepath.Join(runDir, "harness.db")
+	serveDSN := "sqlite:" + filepath.Join(runDir, "serve.db")
+
 	report := &Report{
 		Title:   "keel-board Phase 0 E2E（task 9.2）",
 		Commit:  gitOutput(root, "rev-parse", "--short", "HEAD"),
 		Branch:  gitOutput(root, "rev-parse", "--abbrev-ref", "HEAD"),
 		Started: time.Now(), GoVersion: runtime.Version(),
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
-		DSN:      redactDSN(dsn), Artifacts: map[string]string{},
+		DSN:      serveDSN, Artifacts: map[string]string{},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
-
-	base := fmt.Sprintf("keel_e2e_%d", time.Now().UnixNano())
-	harnessSchema, serveSchema := base+"_h", base+"_s"
-	cleanupHarness, err := createSchema(ctx, dsn, harnessSchema)
-	if err != nil {
-		report.Steps = append(report.Steps, &Step{
-			ID: "preflight.1", Group: "preflight", Name: "创建隔离 schema",
-			Action: "CREATE SCHEMA " + harnessSchema, Expect: "成功", Actual: err.Error(),
-			Status: StatusFail, Started: time.Now(), Assertions: []Assertion{{Name: "schema", Pass: false, Expected: "成功", Actual: err.Error()}},
-		})
-		report.Finalize()
-		writeReport(report, outDir)
-		fmt.Fprintln(os.Stderr, "keel-board e2e:", err)
-		return 1
-	}
-	cleanupServe, err := createSchema(ctx, dsn, serveSchema)
-	if err != nil {
-		cleanupHarness()
-		report.Finalize()
-		writeReport(report, outDir)
-		fmt.Fprintln(os.Stderr, "keel-board e2e:", err)
-		return 1
-	}
-	if *keepSchemas {
-		fmt.Printf("keeping schemas: %s, %s\n", harnessSchema, serveSchema)
-	} else {
-		defer cleanupHarness()
-		defer cleanupServe()
-	}
 
 	fake, err := newFakePlatform()
 	if err != nil {
@@ -121,7 +99,8 @@ func run() int {
 
 	env := &e2eEnv{
 		ctx: ctx, report: report, fake: fake, root: root, outDir: outDir,
-		dsn: dsn, harnessSchema: harnessSchema, serveSchema: serveSchema,
+		harnessDSN: harnessDSN, serveDSN: serveDSN,
+		keepFiles:     *keepSchemas,
 		injectFailure: *injectFailure,
 	}
 	env.run()
@@ -172,9 +151,9 @@ type e2eEnv struct {
 	fake          *fakePlatform
 	root          string
 	outDir        string
-	dsn           string
-	harnessSchema string
-	serveSchema   string
+	harnessDSN    string
+	serveDSN      string
+	keepFiles     bool
 	harness       *harness
 	serveLogs     string
 	injectFailure bool
@@ -220,7 +199,7 @@ func (e *e2eEnv) run() {
 func (e *e2eEnv) addCoverage() {
 	r := e.report
 	r.AddCoverage("真实 board serve + PostgreSQL + 进程重启", r.GroupStatus("real-serve"),
-		"真实二进制；store=postgres；API 写入/读回/编辑/反应；SIGTERM 后重启读回；sync 条目持久化", r.StepsIn("real-serve"))
+		"真实二进制；store=sqlite；API 写入/读回/编辑/反应；SIGTERM 后重启读回；sync 条目持久化", r.StepsIn("real-serve"))
 	r.AddCoverage("Slack webhook → inbox → board（root/reply/dedupe/echo/签名）", r.GroupStatus("slack-mirror"),
 		"真实 Slack adapter 验签与归一化；inbox dedupe；bot 回声丢弃；未签名 401", r.StepsIn("slack-mirror"))
 	r.AddCoverage("Slack board → outbound → fake 平台", r.GroupStatus("slack-mirror"),
@@ -285,8 +264,8 @@ func (e *e2eEnv) scenarioRealServe() {
 		return
 	}
 
-	board := newRealBoard(boardBin, e.dsn, e.serveSchema)
-	if err := sc.Step("启动真实 board serve（PostgreSQL + sync 键）", "board serve --dsn <schema> --sync-key slack=slack --sync-mirror slack=C_SUPPORT:support", "listening，store=postgres，/v1/board 200", func(step *Step) error {
+	board := newRealBoard(boardBin, e.serveDSN)
+	if err := sc.Step("启动真实 board serve（SQLite + sync 键）", "board serve --store sqlite --profile single --dsn sqlite:<file> --sync-key slack=slack --sync-mirror slack=C_SUPPORT:support", "listening，store=sqlite:<file>，/v1/board 200", func(step *Step) error {
 		if err := board.Start(e.ctx); err != nil {
 			return err
 		}
@@ -296,7 +275,7 @@ func (e *e2eEnv) scenarioRealServe() {
 		}
 		step.Trace("discovery", "GET", "/v1/board", status, "", string(body))
 		step.CheckEQ("discovery 状态", 200, status)
-		step.CheckContains("postgres store", "store=postgres", board.Logs())
+		step.CheckContains("sqlite store", "store=sqlite:", board.Logs())
 		step.CheckBool("board 已监听", strings.Contains(board.Logs(), "board listening on http"), true)
 		return nil
 	}); err != nil {
@@ -432,7 +411,7 @@ func (e *e2eEnv) scenarioRealServe() {
 		return
 	}
 
-	if err := sc.Step("真实 serve 进程重启恢复", "SIGTERM → 重启同一 DSN/schema → 读回线程与 sync entry", "干净退出并读回 edited 文本与 1 条回复", func(step *Step) error {
+	if err := sc.Step("真实 serve 进程重启恢复", "SIGTERM → 重启同一 SQLite 文件 → 读回线程与 sync entry", "干净退出并读回 edited 文本与 1 条回复", func(step *Step) error {
 		if err := board.Stop(); err != nil {
 			return err
 		}
@@ -474,8 +453,8 @@ func (e *e2eEnv) scenarioRealServe() {
 // scenarioHarnessBoot starts the harness-hosted server and checks its wiring.
 func (e *e2eEnv) scenarioHarnessBoot() {
 	sc := e.report.Scenario("harness")
-	e.harness = newHarness(e.fake, e.dsn, e.harnessSchema)
-	if err := sc.Step("启动 harness 服务器（真实 server.New + syncstore + PG）", "构建 Slack/GitHub/Linear entry，PrepareSync，启动 inbound/outbound/subscription", "GET /v1/board 200，三个 key owned", func(step *Step) error {
+	e.harness = newHarness(e.fake, e.harnessDSN)
+	if err := sc.Step("启动 harness 服务器（真实 server.New + syncstore + SQLite）", "构建 Slack/GitHub/Linear entry，PrepareSync，启动 inbound/outbound/subscription", "GET /v1/board 200，三个 key owned", func(step *Step) error {
 		if err := e.harness.Start(e.ctx); err != nil {
 			return err
 		}

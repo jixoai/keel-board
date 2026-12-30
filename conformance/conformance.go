@@ -1,18 +1,14 @@
 // Package conformance is the board's contract test suite. It runs the same
 // assertions against any store.EventStore and proves that the log, the HTTP
 // surface, and the server's auth/tenant seams behave the same over the
-// in-memory store and PostgreSQL.
+// in-memory store and SQLite (the only durable backend).
 //
 // The suite creates every tenant itself and never assumes an empty store. An
 // implementation supplies Options.Store: each call returns a handle to the
-// same durable log (a new PostgreSQL pool on the same schema, or the same
-// in-memory store), so the suite can model two processes sharing one log.
+// same durable log (a new SQLite handle on the same file, or the same
+// in-memory store), so the suite can model a process restart on one log.
 //
 //	go test ./conformance
-//	KEEL_BOARD_TEST_DSN=postgres://... go test ./conformance
-//
-// PostgreSQL runs only when KEEL_BOARD_TEST_DSN (or TEST_DSN) is set; CI must
-// set it, as it does for the repository's other PostgreSQL tests.
 package conformance
 
 import (

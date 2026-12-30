@@ -1,17 +1,16 @@
 # SQLite runbook (single-process backend)
 
-The `sqliteadapter` packages are a first-class dialect adapter: the same domain
-interfaces as `pgadapter`, an owned schema, migrations, tenant predicates,
-leases, health reads and the same conformance suite. It uses
-`github.com/liustack/sqlite` v0.6.1 (cgo-free, builds with `CGO_ENABLED=0`).
-It does **not** claim PostgreSQL parity: cross-process behavior, row-level
-security, push wakeups and performance are deliberately different and are
-documented below.
+The `sqliteadapter` packages are the only durable dialect adapter since
+jixoai/keel #749 removed PostgreSQL and `pgadapter`/pgx: the board's domain
+interfaces, an owned schema, migrations, tenant predicates, leases, health
+reads and the dialect-neutral conformance suite. It uses
+`github.com/liustack/sqlite` (cgo-free, builds with `CGO_ENABLED=0`).
+Cross-process behavior, row-level security and push wakeups are deliberately
+absent and documented below.
 
 SQLite is assembled for **one process**. It deliberately declares
 `CrossProcessLeases=false`; the default cluster profile refuses it with a typed
-`storage.ErrUnsupported`. It is not a fallback for PostgreSQL and it never
-silently downgrades.
+`storage.ErrUnsupported`. Use `--profile single`.
 
 - Adapter: `sqliteadapter` (sync, audit, automation), `sqliteadapter/logstore`
   (board log), `sqliteadapter/schema` (migrations), `sqliteadapter/db`
@@ -48,7 +47,7 @@ same forms:
 
 An explicitly set side-store DSN must name its scheme (`sqlite:` or `file:`); an
 empty one inherits the board's backend. `--sync-schema` and
-`--automation-schema` are PostgreSQL-only and are refused for SQLite.
+`--automation-schema` were removed with PostgreSQL and are refused.
 
 Start a single-process server:
 
@@ -80,18 +79,16 @@ board rebuild --dsn sqlite:/var/lib/keel/board.db
 
 | Profile | Requires | Intended use |
 | --- | --- | --- |
-| `cluster` (default) | `Durable`, `CrossProcessLeases`, `Migrations` | More than one process; PostgreSQL |
+| `cluster` (default) | `Durable`, `CrossProcessLeases`, `Migrations` | Refused for SQLite |
 | `single` (explicit) | `Durable`, `Migrations` | Exactly one process; SQLite |
 
-`--profile single` with PostgreSQL is allowed (one process may own a PostgreSQL
-backend), but `--profile cluster` with SQLite is refused before the adapter is
-opened: no database file is created and no migration is applied. Memory is not a
-profile. It requires the explicit `--dev` flag, cannot be combined with a DSN,
-and a DSN never falls back to memory.
+`--profile cluster` with SQLite is refused before the adapter is opened: no
+database file is created and no migration is applied. Memory is not a profile.
+It requires the explicit `--dev` flag, cannot be combined with a DSN, and a DSN
+never falls back to memory.
 
-The Keel-side mount is a follow-up in this change. Keel's
-`internal/boardintegration` still opens PostgreSQL and requires the cluster
-capabilities; it does not select SQLite yet.
+Keel's `internal/boardintegration` selects SQLite too (issue #749); the
+PostgreSQL board backend was removed.
 
 ## Concurrency and leases
 
@@ -216,9 +213,8 @@ but it is not implemented: a build-tag-only SQLite path that could leave
   The cluster profile fails closed. Two `--profile single` processes on one
   file are unsupported.
 - **One writer.** Write throughput is the file's serialized commit rate.
-  Read-heavy boards are fine; a write-heavy fan-out should use PostgreSQL. A
-  write burst longer than `busy_timeout` becomes `storage.ErrBusy` (503/retry),
-  not a lost write.
+  Read-heavy boards are fine. A write burst longer than `busy_timeout` becomes
+  `storage.ErrBusy` (503/retry), not a lost write.
 - **Local filesystem only.** WAL requires working shared-memory/file locks.
   Do not put the file on NFS, SMB, or a container overlay that does not support
   SQLite locking correctly.
@@ -229,8 +225,8 @@ but it is not implemented: a build-tag-only SQLite path that could leave
 - **Host permissions.** Files are `0600` on Unix, but the directory must be
   `0700` and the host account must not be shared. Windows uses ACLs, not mode
   bits; protect the directory there.
-- **PostgreSQL remains the cluster backend.** This change does not remove,
-  weaken or wrap the PostgreSQL path.
+- **No PostgreSQL.** PostgreSQL and `pgadapter` were removed (jixoai/keel #749);
+  SQLite is the only durable backend. Multi-process assembly is not supported.
 
 ## Verification evidence
 
@@ -240,10 +236,9 @@ results are recorded in the change's evidence section; the required matrix is:
 ```sh
 gofmt -l .                                   # no output
 go vet ./...                                 # exit 0
-go test -count=1 ./...                       # SQLite always; PostgreSQL with DSN
-go test -race -count=1 ./...                 # SQLite always; PostgreSQL with DSN
-KEEL_BOARD_SKIP_POSTGRES=1 CGO_ENABLED=0 go test -count=1 ./...   # SQLite-only matrix
-KEEL_BOARD_TEST_DSN='postgres://...' go test -count=1 ./...       # PostgreSQL regression
+go test -count=1 ./...
+go test -race -count=1 ./...
+CGO_ENABLED=0 go test -count=1 ./...
 go test -count=1 -run TestStorageSQLite -v ./sqliteadapter         # conformance
 ```
 

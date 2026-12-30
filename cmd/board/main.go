@@ -2,17 +2,15 @@
 // needs, label and event-feed core over HTTP.
 //
 //	board serve --dev --addr 127.0.0.1:8790
-//	board serve --dsn 'postgres://user:pass@host/db?sslmode=disable'
 //	board serve --store sqlite --profile single --dsn sqlite:/var/lib/keel/board.db
 //
 // --dev is the explicit in-memory store: it is lost when the process exits.
-// A --dsn selects PostgreSQL or SQLite and a restart replays the log.
-// --profile cluster (default) requires cross-process leases and is the
-// PostgreSQL multi-process assembly; --profile single is one process and is
-// required for SQLite. Processes sharing a PostgreSQL log see each other's
-// writes within --freshness (one second by default): a board rechecks the
-// store's head at that interval, not per request, and a write that loses a race
-// catches up and decides again once.
+// A SQLite --dsn is the only durable backend (PostgreSQL was removed) and a
+// restart replays the log. --profile cluster (default) requires cross-process
+// leases and is refused for SQLite; --profile single is one process and is
+// required for SQLite. A board rechecks the store's head at --freshness (one
+// second by default), not per request, and a write that loses a race catches
+// up and decides again once.
 //
 // The development server trusts its caller headers (see server.DevActor) and
 // allows every permission. It is for curl smoke tests and local work, never
@@ -37,8 +35,6 @@ import (
 	"github.com/jixoai/keel-board/blob"
 	"github.com/jixoai/keel-board/log"
 	"github.com/jixoai/keel-board/metrics"
-	"github.com/jixoai/keel-board/pgadapter"
-	"github.com/jixoai/keel-board/pgadapter/logstore"
 	"github.com/jixoai/keel-board/server"
 	"github.com/jixoai/keel-board/sqliteadapter"
 	sqlitelogstore "github.com/jixoai/keel-board/sqliteadapter/logstore"
@@ -78,23 +74,24 @@ func usage() {
 	fmt.Fprint(os.Stderr, `board: the Keel board server
 
 Usage:
-  board serve [--addr 127.0.0.1:8790] [--store auto|postgres|sqlite|memory]
+  board serve [--addr 127.0.0.1:8790] [--store auto|sqlite|memory]
               [--profile cluster|single] [--dev]
-              [--dsn postgres://... | sqlite:/path/board.db]
+              [--dsn sqlite:/path/board.db]
               [--sqlite-busy-timeout 5s] [--freshness 1s] [--blobs <dir>] [--verbose]
-              [--audit-dsn postgres://... | sqlite:/path/audit.db]
-              [--sync-tenant <tenant>] [--sync-dsn <dsn>] [--sync-schema <schema>]
+              [--audit-dsn sqlite:/path/audit.db]
+              [--sync-tenant <tenant>] [--sync-dsn <dsn>]
               [--sync-key key=platform] [--sync-mirror key=platformChannel:boardChannel]
               [--sync-start key=platformChannel]
-              [--automation-tenant <tenant>] [--automation-dsn <dsn>] [--automation-schema <schema>]
+              [--automation-tenant <tenant>] [--automation-dsn <dsn>]
               [--automation-poll 1s] [--automation-lease 5m] [--automation-action-timeout 2m]
               [--automation-bot actor]
-  board rebuild --dsn postgres://... | sqlite:/path/board.db [--store ...] [--tenant <tenant>]...
+  board rebuild --dsn sqlite:/path/board.db [--store ...] [--tenant <tenant>]...
   board version
 
---store selects the backend. auto reads the DSN scheme (postgres:// or
-sqlite:/file:, case-insensitive); with no DSN the store is memory and --dev is
-required. It never falls back to memory when a DSN was given.
+--store selects the backend. auto reads the DSN scheme (sqlite:/file:,
+case-insensitive); with no DSN the store is memory and --dev is required. It
+never falls back to memory when a DSN was given. PostgreSQL was removed
+(keel #749): --store postgres and postgres:// DSNs are refused.
 
 --dev is the explicit in-memory development store. It is refused with a DSN.
 
@@ -102,8 +99,8 @@ required. It never falls back to memory when a DSN was given.
 requires Durable, CrossProcessLeases and Migrations; a SQLite adapter declares
 no cross-process leases, so it is refused with a typed storage.ErrUnsupported
 before any file is created. single is explicit: one process owns the backend, so
-it requires Durable and Migrations but not cross-process leases. Use --profile
-single with SQLite.
+it requires Durable and Migrations but not cross-process leases. SQLite requires
+--profile single.
 
 board rebuild replays each tenant's durable log into a cold projection and
 prints its digest; a running server rebuilds through
@@ -141,19 +138,6 @@ func openStore(ctx context.Context, cfg storeConfig, profile assemblyProfile) (e
 	switch cfg.Dialect {
 	case storeMemory:
 		return store.NewMemory(), func() {}, "memory", nil
-	case storePostgres:
-		if err := preflightProfile(storePostgres, backendLog, "postgres", profile); err != nil {
-			return nil, nil, "", err
-		}
-		postgres, err := pglogstore.OpenLogDSN(ctx, cfg.DSN)
-		if err != nil {
-			return nil, nil, "", err
-		}
-		if err := requireAdapterCapabilities(postgres, profile); err != nil {
-			postgres.Close()
-			return nil, nil, "", profileError("postgres", profile, err)
-		}
-		return postgres, postgres.Close, "postgres", nil
 	case storeSQLite:
 		if err := preflightProfile(storeSQLite, backendLog, "sqlite", profile); err != nil {
 			return nil, nil, "", err
@@ -179,19 +163,6 @@ func openAudit(ctx context.Context, cfg storeConfig, profile assemblyProfile) (a
 	switch cfg.Dialect {
 	case storeMemory:
 		return audit.NewMemory(), func() {}, "memory", nil
-	case storePostgres:
-		if err := preflightProfile(storePostgres, backendService, "postgres audit", profile); err != nil {
-			return nil, nil, "", err
-		}
-		postgres, err := pgadapter.OpenAudit(ctx, pgadapter.AuditOptions{DSN: cfg.DSN})
-		if err != nil {
-			return nil, nil, "", err
-		}
-		if err := requireAdapterCapabilities(postgres, profile); err != nil {
-			postgres.Close()
-			return nil, nil, "", profileError("postgres", profile, err)
-		}
-		return postgres, postgres.Close, "postgres", nil
 	case storeSQLite:
 		if err := preflightProfile(storeSQLite, backendService, "sqlite audit", profile); err != nil {
 			return nil, nil, "", err
@@ -311,14 +282,14 @@ func devServerWithObservability(logger *slog.Logger, board *log.Board, blobs blo
 func serve(args []string) error {
 	flags := flag.NewFlagSet("board serve", flag.ExitOnError)
 	addr := flags.String("addr", "127.0.0.1:8790", "the address to listen on")
-	storeKind := flags.String("store", "auto", "backend: auto (from --dsn scheme), postgres, sqlite or memory")
-	profileFlag := flags.String("profile", "cluster", "assembly profile: cluster (multi-process, requires cross-process leases) or single (one process; required for sqlite)")
-	dsn := flags.String("dsn", "", "PostgreSQL DSN or SQLite file for the board's log; empty requires --dev")
+	storeKind := flags.String("store", "auto", "backend: auto (from --dsn scheme), sqlite or memory")
+	profileFlag := flags.String("profile", "cluster", "assembly profile: cluster (requires cross-process leases) or single (one process; required for sqlite)")
+	dsn := flags.String("dsn", "", "SQLite file for the board's log (sqlite:/path); empty requires --dev")
 	dev := flags.Bool("dev", false, "use the in-memory store (development only; required when no --dsn is given)")
 	sqliteBusy := flags.Duration("sqlite-busy-timeout", 5*time.Second, "how long a SQLite connection waits for another writer before failing")
 	freshness := flags.Duration("freshness", time.Second, "how stale a shared store cache may be; negative disables the check")
 	blobsDir := flags.String("blobs", "", "directory for attachment files (default: memory)")
-	auditDSN := flags.String("audit-dsn", "", "DSN for the operational audit (postgres:// or sqlite:/path); empty uses --dsn, or memory when that is empty")
+	auditDSN := flags.String("audit-dsn", "", "DSN for the operational audit (sqlite:/path); empty uses --dsn, or memory when that is empty")
 	verbose := flags.Bool("verbose", false, "log every request")
 	syncCfg := registerSyncFlags(flags)
 	automationCfg := registerAutomationFlags(flags)

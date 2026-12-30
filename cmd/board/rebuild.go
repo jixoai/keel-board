@@ -24,8 +24,8 @@ import (
 // offline equivalent: it proves every tenant replays and hashes the same.
 func rebuild(args []string) error {
 	flags := flag.NewFlagSet("board rebuild", flag.ExitOnError)
-	storeKind := flags.String("store", "auto", "backend: auto (from --dsn scheme), postgres or sqlite")
-	dsn := flags.String("dsn", "", "DSN of the board's log: postgres://... or sqlite:/path/board.db (required)")
+	storeKind := flags.String("store", "auto", "backend: auto (from --dsn scheme), sqlite or memory")
+	dsn := flags.String("dsn", "", "DSN of the board's log: sqlite:/path/board.db (required; PostgreSQL was removed)")
 	sqliteBusy := flags.Duration("sqlite-busy-timeout", 5*time.Second, "how long a SQLite connection waits for another writer before failing")
 	var tenants stringList
 	flags.Var(&tenants, "tenant", "a tenant to rebuild (repeatable; default: every tenant in the log)")
